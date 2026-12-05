@@ -14,11 +14,83 @@
 #include "ggml-impl.h"
 #include "ggml-backend-moe-cache.h"
 
+#include <algorithm>
+#include <atomic>
+#include <thread>
+#if defined(__linux__)
+#include <sched.h>
+#endif
+
 // Optional MoE expert cache function table, populated by a supporting backend.
 struct ggml_moe_cache_api ggml_moe_cache = {};
+struct ggml_moe_cache_exl3_int8_api ggml_moe_cache_exl3_int8 = {};
 const struct ggml_type_traits_cpu * (*ggml_moe_cache_cpu_traits)(enum ggml_type type) = nullptr;
 void (*ggml_moe_cache_cpu_rows)(enum ggml_type type, int n, float * const * dst,
         const void * w, size_t stride, int64_t rows, const void * const * act, int nr) = nullptr;
+
+static std::atomic<uint64_t> g_cpu_reserved[16]; // 1024 cpus
+static std::atomic<int> g_cpu_reserve_gen{0};
+
+void ggml_cpu_reserve_core(int cpu) {
+    if (cpu < 0 || cpu >= 1024) {
+        return;
+    }
+    const uint64_t bit = 1ull << (cpu % 64);
+    if ((g_cpu_reserved[cpu / 64].fetch_or(bit) & bit) == 0) {
+        g_cpu_reserve_gen.fetch_add(1);
+    }
+}
+
+bool ggml_cpu_core_reserved(int cpu) {
+    return cpu >= 0 && cpu < 1024 && (g_cpu_reserved[cpu / 64].load(std::memory_order_relaxed) >> (cpu % 64)) & 1;
+}
+
+int ggml_cpu_reserve_generation(void) {
+    return g_cpu_reserve_gen.load(std::memory_order_acquire);
+}
+
+int ggml_cpu_reserved_count(void) {
+    int n = 0;
+    for (auto & word : g_cpu_reserved) {
+        for (uint64_t w = word.load(std::memory_order_relaxed); w; w &= w - 1) {
+            n++;
+        }
+    }
+    return n;
+}
+
+int ggml_cpu_budget(void) {
+    static const int budget = [] {
+        int n = (int) std::max(std::thread::hardware_concurrency(), 1u);
+#if defined(__linux__)
+        cpu_set_t set;
+        if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+            n = std::max(CPU_COUNT(&set), 1);
+        }
+        // cgroup v2 "quota period", then v1
+        long long quota = -1, period = 0;
+        if (FILE * f = fopen("/sys/fs/cgroup/cpu.max", "r")) {
+            if (fscanf(f, "%lld %lld", &quota, &period) != 2) {
+                quota = -1;
+            }
+            fclose(f);
+        } else if (FILE * fq = fopen("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r")) {
+            if (FILE * fp = fopen("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r")) {
+                if (fscanf(fq, "%lld", &quota) != 1 || fscanf(fp, "%lld", &period) != 1) {
+                    quota = -1;
+                }
+                fclose(fp);
+            }
+            fclose(fq);
+        }
+        if (quota > 0 && period > 0) {
+            n = std::min(n, (int) std::max(1ll, quota / period));
+        }
+#endif
+        return n;
+    }();
+    return budget;
+}
 
 void ggml_moe_cache_unregister(const void * owner) {
     if (ggml_moe_cache.owner == owner) {
@@ -1016,6 +1088,8 @@ struct ggml_backend_sched_split {
     int device_output_input;
     // graph view of this split
     struct ggml_cgraph graph;
+    // graph.uid while bound to each input copy: backends key replay on the uid, so a rotation must change it
+    uint64_t copy_uid[GGML_SCHED_MAX_COPIES];
 };
 
 struct ggml_backend_sched {
@@ -1311,11 +1385,13 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
                 if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
                     // Prefer the device already running the layer, so each device streams
                     // its own layers' weights over its own link and reads its own cache
-                    static const bool offload_local = [] {
+                    static const int offload_local = [] {
                         const char * v = getenv("GGML_SCHED_OFFLOAD_LOCAL");
-                        return v && atoi(v) != 0;
+                        return v ? atoi(v) : -1;
                     }();
-                    if (offload_local && tensor->op == GGML_OP_MUL_MAT_ID) {
+                    // default: EXL3 expert banks, whose per-device cache pools are sized from the tensors each device streams
+                    const bool local = offload_local >= 0 ? offload_local != 0 : ggml_type_is_exl3(src->type);
+                    if (local && tensor->op == GGML_OP_MUL_MAT_ID) {
                         const int b = ggml_backend_sched_input_backend_id(sched, tensor->src[1]);
                         if (b >= 0 && b < src_backend_id &&
                                 ggml_backend_supports_op(sched->backends[b], tensor) &&
@@ -2060,7 +2136,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     // set ids for all splits
     for (int i = 0; i < sched->n_splits; ++i) {
-        sched->splits[i].graph.uid = ggml_graph_next_uid();
+        struct ggml_backend_sched_split * split = &sched->splits[i];
+        for (int c = 0; c < sched->n_copies; ++c) {
+            split->copy_uid[c] = ggml_graph_next_uid();
+        }
+        split->graph.uid = split->copy_uid[sched->cur_copy];
     }
 }
 
@@ -2282,42 +2362,68 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         const ggml_tensor * route;
         int64_t n_expert;
         int32_t lo, n_local;
+        bool has_neg;
         std::vector<ggml_bitset_t> used;
     };
     std::vector<collected_route> collected;
 
+    const auto backend_supports_masked_mmid = [](ggml_backend_t b) -> bool {
+        if (!b) {
+            return false;
+        }
+        if (b->device && ggml_backend_dev_type(b->device) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            return true;
+        }
+        const char * name = ggml_backend_name(b);
+        return name != nullptr && strncmp(name, "CUDA", 4) == 0;
+    };
+
     // One route can feed up, gate and down projections. Share its host bitmap
     // between ordinary copies and lookahead rather than downloading it again.
-    const auto collect_experts = [&](ggml_backend_t backend, ggml_tensor * route, int64_t n_expert,
-                                     const ggml_tensor * node) {
+    // Returns false if a non-windowed route contains a negative ID targeting a
+    // destination backend that does not implement negative-ID zero masking.
+    const auto collect_experts = [&](ggml_backend_t route_backend, ggml_backend_t exec_backend,
+                                     ggml_tensor * route, int64_t n_expert,
+                                     const ggml_tensor * node) -> bool {
         const int32_t lo = ggml_mmid_window_lo(node);
         const int32_t n_local = ggml_mmid_window_n_local(node);
+        const bool allow_neg = n_local != 0 || backend_supports_masked_mmid(exec_backend);
         for (const auto & c : collected) {
             if (c.route == route && c.n_expert == n_expert && c.lo == lo && c.n_local == n_local) {
+                if (c.has_neg && !allow_neg) {
+                    return false;
+                }
                 used_ids = c.used;
-                return;
+                return true;
             }
         }
         // expert-parallel parts read one route through different windows: download it once
         if (route != ids_route) {
             ids.resize(ggml_nbytes(route) / sizeof(int32_t));
-            ggml_backend_tensor_get_async(backend, route, ids.data(), 0, ggml_nbytes(route));
-            ggml_backend_synchronize(backend);
+            ggml_backend_tensor_get_async(route_backend, route, ids.data(), 0, ggml_nbytes(route));
+            ggml_backend_synchronize(route_backend);
             ids_route = route;
         }
+        bool has_neg = false;
         used_ids.assign(ggml_bitset_size(n_expert), 0);
         for (int64_t row = 0; row < route->ne[1]; ++row) {
             for (int64_t col = 0; col < route->ne[0]; ++col) {
                 const int32_t raw_id = ids[row * route->nb[1]/sizeof(int32_t) + col * route->nb[0]/sizeof(int32_t)];
                 const int32_t id = ggml_mmid_expert_index(raw_id, lo, n_local);
-                // Windowed banks zero absent experts instead of reading weights.
-                if (n_local != 0 && id < 0) continue;
-                GGML_ASSERT(id >= 0 && id < n_expert);
+                if (id < 0) {
+                    has_neg = true;
+                    if (!allow_neg) {
+                        return false;
+                    }
+                    continue;
+                }
+                GGML_ASSERT(id < n_expert);
                 ggml_bitset_set(used_ids.data(), id);
             }
         }
         if (collected.size() >= 16) collected.clear();
-        collected.push_back({route, n_expert, lo, n_local, used_ids});
+        collected.push_back({route, n_expert, lo, n_local, has_neg, used_ids});
+        return true;
     };
 
     // user inputs are copied synchronously into this copy's buffers, which are free once the graph that last
@@ -2453,7 +2559,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         }
                     }
 
-                    collect_experts(ids_backend, ids_tensor, n_expert, node);
+                    if (!collect_experts(ids_backend, split_backend, ids_tensor, n_expert, node)) {
+                        return GGML_STATUS_FAILED;
+                    }
 
                     if (ggml_moe_cache.prefill_copy && ids_tensor->ne[1] > 16 &&
                             ggml_moe_cache.prefill_copy(sched->moe_cache_session, split_backend,
@@ -2589,8 +2697,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             break;
                         }
                     }
-                    collect_experts(route_backend, route, source->ne[2], next->graph.nodes[0]);
-                    ready = used_ids.data();
+                    if (collect_experts(route_backend, sched->backends[next->backend_id], route, source->ne[2], next->graph.nodes[0])) {
+                        ready = used_ids.data();
+                    }
                 }
                 prefetch.job[j] = ggml_moe_cache.prefetch_begin(sched->moe_cache_session,
                         sched->backends[next->backend_id], source, tensor_copy(source, next->backend_id, sched->cur_copy),
@@ -2714,6 +2823,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
     const char * GGML_SCHED_DEBUG_REALLOC = getenv("GGML_SCHED_DEBUG_REALLOC");
     sched->debug_realloc = GGML_SCHED_DEBUG_REALLOC ? atoi(GGML_SCHED_DEBUG_REALLOC) : sched->debug_realloc;
 
+    // meta shards keep the source pointers they were built with, so they cannot follow rotating input copies
+    for (int b = 0; b < n_backends; b++) {
+        parallel = parallel && !ggml_backend_is_meta(backends[b]);
+    }
+
     sched->n_backends = n_backends;
     sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
     sched->last_graph_slot = -1;
@@ -2767,7 +2881,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
 void ggml_backend_sched_set_moe_cache(
         ggml_backend_sched_t sched, enum ggml_moe_cache_mode mode,
-        size_t budget_mib, int max_devices, int expert_parallel, int cpu_overlap,
+        size_t budget_mib, int max_devices, ggml_backend_dev_t preferred_device, int expert_parallel, int cpu_overlap,
         const char * profile_path) {
     GGML_ASSERT(sched);
     GGML_ASSERT(cpu_overlap >= -2 && cpu_overlap <= 8);
@@ -2796,6 +2910,7 @@ void ggml_backend_sched_set_moe_cache(
     }
     if (cpu_overlap != -2) config.overlap_cpu_rows = cpu_overlap;
     config.max_devices = max_devices;
+    config.preferred_device = preferred_device;
 
     void * cache_backends[GGML_SCHED_MAX_BACKENDS];
     for (int index = 0; index < sched->n_backends; index++) {
@@ -2959,7 +3074,8 @@ static void ggml_backend_sched_rebind_copy(ggml_backend_sched_t sched, int copy)
         }
     }
     for (int s = 0; s < sched->n_splits; s++) {
-        const struct ggml_backend_sched_split * split = &sched->splits[s];
+        struct ggml_backend_sched_split * split = &sched->splits[s];
+        split->graph.uid = split->copy_uid[copy];
         for (int i = 0; i < split->graph.n_nodes; i++) {
             struct ggml_tensor * node = split->graph.nodes[i];
             for (int j = 0; j < GGML_MAX_SRC; j++) {

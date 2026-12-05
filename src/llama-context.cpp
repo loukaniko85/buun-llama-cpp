@@ -145,6 +145,19 @@ static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     throw std::runtime_error("Unsupported ctx type");
 }
 
+// The device running a layer (>= min_layer) with routed experts. An expert cache kept on one device must
+// sit there: the scheduler asks only the device running a layer's activations to route its experts.
+static ggml_backend_dev_t llama_moe_layer_device(const llama_model & model, int64_t min_layer) {
+    std::vector<llama_moe_tensor_info> info(llama_model_get_moe_tensor_info(&model, nullptr, 0));
+    llama_model_get_moe_tensor_info(&model, info.data(), info.size());
+    for (const auto & t : info) {
+        if (t.layer >= min_layer && t.layer < (int64_t) model.hparams.n_layer_all) {
+            return model.dev_layer(t.layer);
+        }
+    }
+    return nullptr;
+}
+
 static bool turbo_vbr_layer_schedule_enabled() {
     const char * e = getenv("VBR_LAYER_SCHEDULE");
     return e && e[0];
@@ -252,6 +265,7 @@ llama_context::llama_context(
     cparams.moe_cache_mode          = params.moe_cache_mode;
     cparams.moe_cache_budget_mib    = params.moe_cache_budget_mib;
     cparams.moe_cache_max_devices   = 0;
+    cparams.moe_cache_device        = nullptr;
     cparams.moe_cache_expert_parallel = params.moe_cache_expert_parallel;
     cparams.moe_cache_cpu_overlap = params.moe_cache_cpu_overlap;
     cparams.moe_cache_profile_path = params.moe_cache_profile_path
@@ -299,6 +313,7 @@ llama_context::llama_context(
             cparams.moe_cache_budget_mib = (std::max(nextn_expert_bytes, moe_cache_provider.minimum_slab_bytes) >> 20) +
                 mtp_moe_cache_scratch_mib;
             cparams.moe_cache_max_devices = 1;
+            cparams.moe_cache_device      = llama_moe_layer_device(model, hparams.n_layer());
         }
     }
     cparams.rope_scaling_type = params.rope_scaling_type;
@@ -1285,6 +1300,7 @@ void llama_context::sched_reserve() {
             sched.get(), moe_cache_mode,
             cparams.moe_cache_budget_mib,
             cparams.moe_cache_max_devices,
+            cparams.moe_cache_device,
             moe_cache_expert_parallel,
             cparams.moe_cache_cpu_overlap,
             cparams.moe_cache_profile_path.empty() ? nullptr :
@@ -1358,6 +1374,7 @@ void llama_context::sched_reserve() {
                         sched.get(), moe_cache_mode,
                         cparams.moe_cache_budget_mib,
                         cparams.moe_cache_max_devices,
+                        cparams.moe_cache_device,
                         moe_cache_expert_parallel,
                         cparams.moe_cache_cpu_overlap,
                         cparams.moe_cache_profile_path.empty() ? nullptr :
@@ -2166,13 +2183,10 @@ void llama_context::set_dflash_fused_inject(bool enable) {
 
 ggml_tensor * llama_context::dflash_draft_stage_init(llama_context * ctx_dft, const int32_t * layer_ids, int32_t n_layers, int64_t n_embd_enc, int32_t n_carry_rows) {
     if (cparams.dflash_draft_stage) {
-        return cparams.dflash_draft_stage; // idempotent
+        return dflash_stage_dft; // idempotent
     }
     if (!layer_ids || n_layers <= 0 || n_embd_enc <= 0) {
         return nullptr;
-    }
-    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-        return nullptr; // shards hold partial rows; host capture handles TP
     }
 
     // both scheds touch the stage: this context's graph writes it (D2D capture copies)
@@ -2180,25 +2194,42 @@ ggml_tensor * llama_context::dflash_draft_stage_init(llama_context * ctx_dft, co
     // absent from either sched aborts at graph split. Pick the first GPU present in
     // both backend sets; the target's primary GPU stays preferred when the drafter is
     // unpinned (its devices then cover the target's).
-    ggml_backend_t gpu_backend = nullptr;
-    for (auto & backend : backends) {
-        auto * dev = ggml_backend_get_device(backend.get());
-        if (!dev || (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU &&
-                     ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
-            continue;
+    auto dft_has_dev = [ctx_dft](ggml_backend_dev_t dev) {
+        if (!ctx_dft) {
+            return true;
         }
-        bool dft_has_dev = ctx_dft == nullptr;
-        if (ctx_dft) {
-            for (auto & b : ctx_dft->backends) {
-                if (ggml_backend_get_device(b.get()) == dev) {
-                    dft_has_dev = true;
-                    break;
-                }
+        for (auto & b : ctx_dft->backends) {
+            if (ggml_backend_get_device(b.get()) == dev) {
+                return true;
             }
         }
-        if (dft_has_dev) {
-            gpu_backend = backend.get();
-            break;
+        return false;
+    };
+    ggml_backend_t gpu_backend = nullptr;
+    ggml_backend_dev_t stage_dev = nullptr;
+    int meta_idx = -1;
+    if (ggml_backend_t meta_backend = find_meta_backend()) {
+        // tensor split: the captured layer inputs are post-all-reduce, so MIRRORED. The
+        // stage lives in the meta buffer (unknown names split MIRRORED), each device
+        // copies into its own replica, and the drafter reads the one on its device.
+        for (size_t j = 0; j < ggml_backend_meta_n_backends(meta_backend); ++j) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(ggml_backend_meta_simple_backend(meta_backend, j));
+            if (dft_has_dev(dev)) {
+                gpu_backend = meta_backend;
+                stage_dev   = dev;
+                meta_idx    = (int) j;
+                break;
+            }
+        }
+    } else {
+        for (auto & backend : backends) {
+            auto * dev = ggml_backend_get_device(backend.get());
+            if (dev && (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                        ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) && dft_has_dev(dev)) {
+                gpu_backend = backend.get();
+                stage_dev   = dev;
+                break;
+            }
         }
     }
     if (!gpu_backend) {
@@ -2234,17 +2265,18 @@ ggml_tensor * llama_context::dflash_draft_stage_init(llama_context * ctx_dft, co
 
     dflash_stage_ctx.reset(stage_ctx);
     dflash_stage_buf.reset(buf);
-    dflash_stage_carry = carry;
+    dflash_stage_dft   = meta_idx >= 0 ? ggml_backend_meta_buffer_simple_tensor(stage, meta_idx) : stage;
+    dflash_stage_carry = meta_idx >= 0 && carry ? ggml_backend_meta_buffer_simple_tensor(carry, meta_idx) : carry;
 
     cparams.dflash_draft_stage = stage;
     cparams.dflash_draft_stage_layers.assign(layer_ids, layer_ids + n_layers);
 
-    LLAMA_LOG_INFO("%s: draft capture staging: %d layers x %" PRId64 " embd x %" PRId64 " rows (%.1f MB, device-resident on %s)\n",
+    LLAMA_LOG_INFO("%s: draft capture staging: %d layers x %" PRId64 " embd x %" PRId64 " rows (%.1f MB, device-resident on %s%s)\n",
             __func__, n_layers, n_embd_enc / n_layers, max_rows,
             ggml_backend_buffer_get_size(buf) / (1024.0 * 1024.0),
-            ggml_backend_dev_name(ggml_backend_get_device(gpu_backend)));
+            ggml_backend_dev_name(stage_dev), meta_idx >= 0 ? ", mirrored across the tensor split" : "");
 
-    return stage;
+    return dflash_stage_dft;
 }
 
 void llama_context::set_dflash_inject_stage(ggml_tensor * stage) {
@@ -2258,7 +2290,7 @@ void llama_context::set_dflash_inject_rows(const int32_t * rows, int32_t n) {
 // caller must have fenced this context's in-flight compute after the capture decode
 // (common_speculative's process() synchronizes before its per-seq loop)
 bool llama_context::dflash_draft_stage_carry(int32_t src_row0, int32_t n_rows, int32_t dst_row0) {
-    ggml_tensor * stage = cparams.dflash_draft_stage;
+    ggml_tensor * stage = dflash_stage_dft;
     ggml_tensor * carry = dflash_stage_carry;
     if (!stage || !carry || n_rows <= 0) {
         return false;
@@ -4617,10 +4649,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     // set the input data for the input tensors
-    {
-        // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
-        res->set_inputs(&ubatch);
-    }
+    // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+    res->set_inputs(&ubatch);
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
@@ -5872,7 +5902,9 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_NANBEIGE ||
         model.arch == LLM_ARCH_MINIMAX_01 ||
         model.arch == LLM_ARCH_MINIMAX_M3 ||
-        model.arch == LLM_ARCH_HY_V4) {
+        model.arch == LLM_ARCH_HY_V4 ||
+        model.arch == LLM_ARCH_INKLING2 ||
+        model.arch == LLM_ARCH_INKLING2_LOOP) {
         res = std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     } else if (has_dflash_compat_selector) {
         // The upstream compatibility DFlash convolutions and selector are shape work rather
@@ -8164,6 +8196,38 @@ void llama_set_dflash_proposal_uniforms(
         return;
     }
     ctx->set_dflash_proposal_uniforms(seq_id, values, n);
+}
+
+void llama_prefetch_tokens(
+        llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_pos pos,
+        const llama_token * tokens,
+        int32_t n_tokens) {
+    static const bool enabled = !getenv("LLAMA_PREFETCH_HINT") || atoi(getenv("LLAMA_PREFETCH_HINT")) != 0;
+    if (!enabled || !ctx || seq_id < 0 || seq_id >= LLAMA_MAX_SEQ || pos < 0 || !tokens || n_tokens <= 0) {
+        return;
+    }
+    std::vector<llama_token>    token(tokens, tokens + n_tokens);
+    std::vector<llama_pos>      positions(n_tokens);
+    std::vector<int32_t>        n_seq_id(n_tokens, 1);
+    std::vector<llama_seq_id *> seq_ids(n_tokens, &seq_id);
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        positions[i] = pos + i;
+    }
+    llama_ubatch ub = {};
+    ub.b_equal_seqs = 1;
+    ub.n_tokens     = n_tokens;
+    ub.n_seq_tokens = n_tokens;
+    ub.n_seqs       = 1;
+    ub.n_seqs_unq   = 1;
+    ub.n_pos        = 1;
+    ub.token        = token.data();
+    ub.pos          = positions.data();
+    ub.n_seq_id     = n_seq_id.data();
+    ub.seq_id       = seq_ids.data();
+    ub.seq_id_unq   = &seq_id;
+    ctx->get_model().prefetch_tokens(ub, ctx->get_memory());
 }
 
 float * llama_get_embeddings(llama_context * ctx) {
