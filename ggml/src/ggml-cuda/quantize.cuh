@@ -86,7 +86,8 @@ void quantize_scatter_mmq_fp4_cuda(const float *   x,
                                    int64_t         n_tokens,
                                    int64_t         nrows_dst,
                                    int             n_expert_used,
-                                   cudaStream_t    stream);
+                                   cudaStream_t    stream,
+                                   bool            emit_pdl_lc = false);
 
 void quantize_scatter_mmq_q8_1_cuda(const float *   x,
                                     const int32_t * ids_src1_inv,
@@ -99,3 +100,80 @@ void quantize_scatter_mmq_q8_1_cuda(const float *   x,
                                     int64_t         nrows_dst,
                                     int             n_expert_used,
                                     cudaStream_t    stream);
+
+struct ggml_cuda_situ_quant_args {
+    const float * gate;
+    const float * up;
+    const float * row_scale; // nullable
+    int64_t       g_s1;      // row stride in floats (flat 2D: s2 == ne1 * s1)
+    int64_t       u_s1;
+    float         s[4];
+    float         b[4];
+};
+
+// Fused (scaled) SITU activation + NVFP4 MMQ activation quantization (reads gate/up once, avoids F32 intermediate).
+void situ_quantize_mmq_nvfp4_cuda(
+        const ggml_cuda_situ_quant_args & situ,
+        const int32_t * ids,
+        void *          vy,
+        float *         scale,
+        int64_t         ne00,
+        int64_t         ne0,
+        int64_t         ne1,
+        cudaStream_t    stream);
+
+// Fused SITU + NVFP4 MMQ activation quantization reading sequential compact BF16 [2*ne00, ne1] from L2.
+// Optionally zeros a scalar work_counter and a float buffer in-kernel to avoid cudaMemsetAsync barriers.
+void situ_quantize_mmq_nvfp4_bf16_cuda(
+        const nv_bfloat16 * compact_gu,
+        const float         s[4],
+        const float         b[4],
+        void *              vy,
+        float *             scale,
+        int64_t             ne00,
+        int64_t             ne0,
+        int64_t             ne1,
+        cudaStream_t        stream,
+        unsigned int *      work_counter = nullptr,
+        float *             zero_buf = nullptr,
+        int64_t             zero_count = 0,
+        bool                emit_pdl_lc = false);
+
+// Fused SwiGLU + NVFP4 MMQ activation quantization reading sequential compact BF16
+// gate [ne00, ne1] and up [ne00, ne1] from L2. Optionally resets a scalar work_counter
+// and zeroes a float buffer in-kernel to avoid cudaMemsetAsync barriers.
+void swiglu_quantize_mmq_nvfp4_bf16_cuda(
+        const nv_bfloat16 * compact_gate,
+        const nv_bfloat16 * compact_up,
+        void *              vy,
+        float *             scale,
+        int64_t             ne00,
+        int64_t             ne0,
+        int64_t             ne1,
+        cudaStream_t        stream,
+        unsigned int *      work_counter = nullptr,
+        float *             zero_buf = nullptr,
+        int64_t             zero_count = 0,
+        bool                emit_pdl_lc = false,
+        const int32_t *     n_valid_rows_ptr = nullptr);
+
+struct ggml_cuda_nvfp4_moe_gu_args {
+    const ggml_tensor * gate_up_node;
+    const ggml_tensor * gate_up_w;
+    const ggml_tensor * x_in;
+    const ggml_tensor * ids;
+    const float       * gu_scale_table; // nullable
+    float               s[4];
+    float               b[4];
+};
+
+struct ggml_cuda_nvfp4_swiglu_moe_args {
+    const ggml_tensor * gate_node;
+    const ggml_tensor * gate_w;
+    const ggml_tensor * up_node;
+    const ggml_tensor * up_w;
+    const ggml_tensor * x_in;
+    const ggml_tensor * ids;
+    const float       * gate_scale_table; // nullable
+    const float       * up_scale_table;   // nullable
+};

@@ -252,9 +252,10 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
-    ggml_tensor * tokens = nullptr; // I32 [n_batch]
-    ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
-    ggml_tensor * h      = nullptr; // F32 [n_embd, n_batch]
+    ggml_tensor * tokens      = nullptr; // I32 [n_batch]
+    ggml_tensor * embd        = nullptr; // F32 [n_embd, n_batch]
+    ggml_tensor * h           = nullptr; // F32 [n_embd, n_batch]
+    ggml_tensor * dev_h_input = nullptr; // persistent device-resident hidden buffer bound at build time
 
     const int64_t n_embd = 0;
 };
@@ -896,6 +897,12 @@ public:
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
+    // compact 1D position inputs when masks and rel_pos matrices are generated via GGML_OP_KQ_MASK_POS
+    ggml_tensor * self_q_pos     = nullptr; // I32 [n_tokens]
+    ggml_tensor * self_k_pos     = nullptr; // I32 [n_kv]
+    ggml_tensor * self_k_pos_swa = nullptr; // I32 [n_kv_swa]
+    bool          use_pos_op     = false;
+
     const uint32_t extent;
     const uint32_t extent_swa;
 
@@ -1051,9 +1058,17 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
+            cparams.dflash_fused_inject     == other.cparams.dflash_fused_inject     &&
+            cparams.dflash_oneg_stage       == other.cparams.dflash_oneg_stage       &&
+            cparams.dflash_sample_temp      == other.cparams.dflash_sample_temp      &&
             cparams.dflash_inject_stage     == other.cparams.dflash_inject_stage     &&
             cparams.dflash_oneg_n_inject    == other.cparams.dflash_oneg_n_inject    &&
+            cparams.dflash_argmax           == other.cparams.dflash_argmax           &&
+            cparams.dflash_topk             == other.cparams.dflash_topk             &&
+            cparams.dflash_n_emit           == other.cparams.dflash_n_emit           &&
+            cparams.dflash_target_argmax_k  == other.cparams.dflash_target_argmax_k  &&
             cparams.dflash_target_mmq_batch == other.cparams.dflash_target_mmq_batch &&
+            cparams.capture_stage           == other.cparams.capture_stage           &&
             cparams.mtp_chain_tok           == other.cparams.mtp_chain_tok           &&
             arch  == other.arch  &&
             gtype == other.gtype &&

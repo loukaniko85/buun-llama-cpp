@@ -1461,10 +1461,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "OPT_STEP_SGD",
 
     "GLU",
+    "KQ_MASK_POS",
     "HOST_FEED",
 };
 
-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1583,10 +1584,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sgd(x)",
 
     "glu(x)",
+    "kq_mask_pos(k_pos, q_pos)",
     "host_feed(seq)",
 };
 
-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -7081,6 +7083,52 @@ struct ggml_tensor * ggml_turbo_wht(
     return result;
 }
 
+// ggml_kq_mask_pos / ggml_rel_pos_matrix
+
+struct ggml_tensor * ggml_kq_mask_pos(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * k_pos,
+        struct ggml_tensor  * q_pos,
+        enum ggml_type        type,
+        int32_t               n_swa,
+        int32_t               swa_type,
+        int32_t               causal) {
+    GGML_ASSERT(k_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(k_pos));
+    GGML_ASSERT(q_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(q_pos));
+    GGML_ASSERT(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, type, k_pos->ne[0], q_pos->ne[0], 1, 1);
+
+    ggml_set_op_params_i32(result, 0, n_swa);
+    ggml_set_op_params_i32(result, 1, swa_type);
+    ggml_set_op_params_i32(result, 2, causal);
+
+    result->op     = GGML_OP_KQ_MASK_POS;
+    result->src[0] = k_pos;
+    result->src[1] = q_pos;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_rel_pos_matrix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * k_pos,
+        struct ggml_tensor  * q_pos,
+        int32_t               extent) {
+    GGML_ASSERT(k_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(k_pos));
+    GGML_ASSERT(q_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(q_pos));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k_pos->ne[0], q_pos->ne[0]);
+
+    ggml_set_op_params_i32(result, 0, extent);
+
+    result->op     = GGML_OP_KQ_MASK_POS;
+    result->src[0] = k_pos;
+    result->src[1] = q_pos;
+
+    return result;
+}
+
 // ggml_host_feed
 
 struct ggml_tensor * ggml_host_feed(
@@ -7368,7 +7416,8 @@ struct ggml_tensor * ggml_dsv4_hc_mix(
     GGML_ASSERT(x->ne[3] == 1);
     GGML_ASSERT(w_norm->ne[0] == n_embd && w_norm->ne[1] == hc && ggml_is_contiguous(w_norm));
     GGML_ASSERT(w_down->ne[0] == hc_dim && w_down->ne[2] == 1 && w_down->ne[3] == 1);
-    GGML_ASSERT(w_up->type == w_down->type);
+    GGML_ASSERT(w_up->type == w_down->type ||
+            (w_down->type == GGML_TYPE_Q8_0 && w_up->type == GGML_TYPE_Q6_K));
     GGML_ASSERT(w_up->ne[0] == r && w_up->ne[1] == hc_dim && w_up->ne[2] == 1 && w_up->ne[3] == 1);
     if (w_inject) {
         GGML_ASSERT(w_inject->type == w_down->type);
@@ -7403,7 +7452,7 @@ struct ggml_tensor * ggml_dflash2_conv(
         int32_t               block_size) {
     GGML_ASSERT(hidden->type == GGML_TYPE_F32);
     GGML_ASSERT(projected->type == GGML_TYPE_F32);
-    GGML_ASSERT(base->type == GGML_TYPE_F16 || base->type == GGML_TYPE_F32);
+    GGML_ASSERT(base->type == GGML_TYPE_F16 || base->type == GGML_TYPE_BF16 || base->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_matrix(hidden));
     GGML_ASSERT(ggml_is_matrix(projected));
     GGML_ASSERT(side == 0 || side == 1);

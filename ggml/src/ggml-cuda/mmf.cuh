@@ -43,6 +43,15 @@ struct mmf_ids_data {
 
 void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
 
+bool ggml_cuda_mul_mat_f_moe_gate_up_glu(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * up_w, const ggml_tensor * gate_w,
+    const ggml_tensor * src1, const ggml_tensor * ids,
+    ggml_glu_op glu_op, float glu_alpha, float glu_limit, ggml_tensor * dst);
+
+bool ggml_cuda_mul_mat_f_moe_down_reduce(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * down_w, const ggml_tensor * down_x, const ggml_tensor * down_ids,
+    const ggml_tensor * expert_scale, const ggml_tensor * weights, ggml_tensor * dst);
+
 bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const int64_t * scr0_ne, const size_t * src0_nb, const int src1_ncols, bool mul_mat_id);
 
 template <typename T, int rows_per_block, int cols_per_block, int nwarps, bool has_ids>
@@ -87,15 +96,21 @@ static __global__ void mul_mat_f(
     constexpr int tile_k_padded = warp_size + mmf_get_padding();
     constexpr int ntA = rows_per_block / tile_A::I;
     constexpr int ntB = (cols_per_block + tile_B::I - 1) / tile_B::I;
+    constexpr bool slot_driven_ids = has_ids && cols_per_block == 1;
 
     const int row0        = blockIdx.x * rows_per_block;
 
     int expert_idx = 0;
     [[maybe_unused]] int col_base = 0;
+    [[maybe_unused]] int slot_direct = 0;
 
     const int channel_dst = has_ids ? 0 : blockIdx.y;
 
-    if constexpr (has_ids) {
+    const int sample_dst  = blockIdx.z;
+    const int sample_x    = sample_dst / sample_ratio;
+    const int sample_y    = sample_dst;
+
+    if constexpr (has_ids && !slot_driven_ids) {
         // experts + tiles of ncols_dst are packed in the y dimension
         int col_tiles = (ncols_dst_total + cols_per_block - 1) / cols_per_block;
         const int nchannels_x = gridDim.y / col_tiles;
@@ -106,15 +121,15 @@ static __global__ void mul_mat_f(
 
     const int channel_x   = has_ids ? expert_idx : (channel_dst / channel_ratio);
     const int channel_y   = channel_dst;
-    const int sample_dst  = blockIdx.z;
-    const int sample_x    = sample_dst / sample_ratio;
-    const int sample_y    = sample_dst;
 
-    x   += int64_t(sample_x)  *stride_sample_x   + channel_x  *stride_channel_x  + row0*stride_row ;
-    y   += int64_t(sample_y)  *stride_sample_y   + (has_ids ? 0 : channel_y  *stride_channel_y);
-    dst += int64_t(sample_dst)*stride_sample_dst + (has_ids ? 0 : channel_dst*stride_channel_dst);
+    const T * const x_base = x + int64_t(sample_x)*stride_sample_x + int64_t(row0)*stride_row;
+    if constexpr (!slot_driven_ids) {
+        x = x_base + int64_t(channel_x)*stride_channel_x;
+    }
+    y   += int64_t(sample_y)  *stride_sample_y   + (has_ids ? int64_t(0) : int64_t(channel_y)  *stride_channel_y);
+    dst += int64_t(sample_dst)*stride_sample_dst + (has_ids ? int64_t(0) : int64_t(channel_dst)*stride_channel_dst);
 
-    if constexpr (has_ids) {
+    if constexpr (has_ids && !slot_driven_ids) {
         constexpr int y_stride_scale = std::is_same_v<T, float> ? 1 : 2;
         const int64_t col_offset = col_base;
         y   += col_offset * stride_col_y * y_stride_scale;
@@ -128,15 +143,33 @@ static __global__ void mul_mat_f(
 
     char * shmem_base = data_mmv;
     [[maybe_unused]] int * slot_map = (int *) shmem_base;
-    char * compute_base = has_ids ? (shmem_base + GGML_PAD(cols_per_block, 16) * sizeof(int)) : shmem_base;
+    char * compute_base = (has_ids && !slot_driven_ids) ? (shmem_base + GGML_PAD(cols_per_block, 16) * sizeof(int)) : shmem_base;
 
     for (int dup_pass = 0; ; ++dup_pass) {
+    if constexpr (slot_driven_ids) {
+        slot_direct = blockIdx.y + dup_pass * (int) gridDim.y;
+        if (slot_direct >= nchannels_dst) {
+            break;
+        }
+        expert_idx = ids[slot_direct * stride_col_id];
+        if (expert_idx < 0 || expert_idx >= channel_ratio) {
+            float * dst_slot = dst + int64_t(slot_direct)*stride_channel_dst + row0;
+            for (int i = threadIdx.y * warp_size + threadIdx.x; i < rows_per_block; i += nwarps * warp_size) {
+                dst_slot[i] = 0.0f;
+            }
+            if (slot_direct + (int) gridDim.y >= nchannels_dst) {
+                break;
+            }
+            continue;
+        }
+        x = x_base + int64_t(expert_idx)*stride_channel_x;
+    }
     tile_C C[ntA][ntB];
 
     T * tile_xy = (T *) compute_base + threadIdx.y*(tile_A::I * tile_k_padded);
 
     int has_more = 0;
-    if constexpr (has_ids) {
+    if constexpr (has_ids && !slot_driven_ids) {
         int found = 0;
         const unsigned long long lane_lt_mask = (1ULL << threadIdx.x) - 1ULL;
 
@@ -214,6 +247,8 @@ static __global__ void mul_mat_f(
 
                     if constexpr (!has_ids) {
                         tile_xy[j0*tile_k_padded + threadIdx.x] = j < cols_per_block ? y[j*stride_col_y + col] : 0.0f;
+                    } else if constexpr (slot_driven_ids) {
+                        tile_xy[j0*tile_k_padded + threadIdx.x] = j < cols_per_block ? y[int64_t(slot_direct)*stride_channel_y + col] : 0.0f;
                     } else {
                         const bool valid = j < cols_per_block && (col_base + j) < ncols_dst_total && slot_map[j] >= 0;
                         tile_xy[j0*tile_k_padded + threadIdx.x] = valid ? y[slot_map[j]*stride_channel_y + j*stride_col_y + col] : 0.0f;
@@ -226,6 +261,9 @@ static __global__ void mul_mat_f(
 
                     if constexpr (!has_ids) {
                         const float2 tmp = j < cols_per_block ? y2[j*stride_col_y + col] : make_float2(0.0f, 0.0f);
+                        tile_xy[j0*tile_k_padded + threadIdx.x] = ggml_cuda_cast<T>(tmp);
+                    } else if constexpr (slot_driven_ids) {
+                        const float2 tmp = j < cols_per_block ? *(const float2*) &y[int64_t(slot_direct)*stride_channel_y + 2*col] : make_float2(0.0f, 0.0f);
                         tile_xy[j0*tile_k_padded + threadIdx.x] = ggml_cuda_cast<T>(tmp);
                     } else {
                         const bool valid = j < cols_per_block && (col_base + j) < ncols_dst_total && slot_map[j] >= 0;
@@ -302,6 +340,13 @@ static __global__ void mul_mat_f(
                 for (int i0 = 0; i0 < sizeof(sum)/sizeof(sum[0]); ++i0) {
                     dst[j*stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
                 }
+            } else if constexpr (slot_driven_ids) {
+                if (j < cols_per_block) {
+#pragma unroll
+                    for (int i0 = 0; i0 < sizeof(sum)/sizeof(sum[0]); ++i0) {
+                        dst[int64_t(slot_direct)*stride_channel_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
+                    }
+                }
             } else {
                 const int slot = (j < cols_per_block) ? slot_map[j] : -1;
                 if (slot >= 0 && (col_base + j) < ncols_dst_total) {
@@ -315,6 +360,12 @@ static __global__ void mul_mat_f(
     }
     if constexpr (!has_ids) {
         break;
+    } else if constexpr (slot_driven_ids) {
+        if (slot_direct + (int) gridDim.y >= nchannels_dst) {
+            break;
+        }
+        __syncthreads();
+        continue;
     }
     if (!__syncthreads_or(has_more)) {
         break;
@@ -693,7 +744,7 @@ void mul_mat_f_cuda(
     GGML_ASSERT(stride_col_y % 2 == 0);
     GGML_ASSERT(ids || nchannels_dst % nchannels_x == 0);
     GGML_ASSERT(       nsamples_dst  % nsamples_x  == 0);
-    const int64_t channel_ratio = nchannels_dst / nchannels_x;
+    const int64_t channel_ratio = ids ? nchannels_x : (nchannels_dst / nchannels_x);
     const int64_t sample_ratio  = nsamples_dst  / nsamples_x;
 
     const int device    = ggml_cuda_get_device();
@@ -715,9 +766,12 @@ void mul_mat_f_cuda(
     const int nbytes_cols_per_block_pad = (amd_wmma_available(cc) || amd_mfma_available(cc)) ? tile_B_16::I : tile_B_8::I;
     const int nbytes_shared_combine = GGML_PAD(cols_per_block, nbytes_cols_per_block_pad) * (nwarps_best*rows_per_block + mmf_get_padding(cc)) * 4;
     const int nbytes_shared = std::max(nbytes_shared_iter, nbytes_shared_combine);
-    const int nbytes_slotmap = ids ? GGML_PAD(cols_per_block, 16) * sizeof(int) : 0;
+    const bool slot_driven_ids = ids != nullptr && cols_per_block == 1;
+    const int nbytes_slotmap = (ids && !slot_driven_ids) ? GGML_PAD(cols_per_block, 16) * sizeof(int) : 0;
     const int nbytes_shared_total = nbytes_shared + nbytes_slotmap;
-    const int64_t grid_y = ids ? nchannels_x : nchannels_dst;
+    const int64_t grid_y = (ids && !slot_driven_ids)
+        ? nchannels_x
+        : (slot_driven_ids ? std::min<int64_t>(nchannels_dst, 65535) : nchannels_dst);
 
     const dim3 block_nums(nrows_x/rows_per_block, grid_y, nsamples_dst);
     const dim3 block_dims(warp_size, nwarps_best, 1);

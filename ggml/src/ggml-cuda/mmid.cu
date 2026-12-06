@@ -106,7 +106,10 @@ static __global__ void mm_ids_helper(
             for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
                 const int iex = iex0 + threadIdx.x;
                 int expert_used = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
-                if (expert_used < 0) {
+                if (iex < n_expert_used && (expert_used < 0 || expert_used >= (int) gridDim.x)) {
+                    if (write_inverse && expert == 0) {
+                        ids_src1[it*n_expert_used + iex] = -1;
+                    }
                     expert_used = INT_MAX; // masked / expert-parallel window: routed elsewhere, never matches
                 }
                 nex_prev += expert_used < expert;
@@ -126,9 +129,12 @@ static __global__ void mm_ids_helper(
         for (int it0 = 0; it0 < n_tokens; it0 += warp_size/neu_padded) {
             const int it  = it0 + threadIdx.x / neu_padded;
             const int iex = threadIdx.x % neu_padded;
-            int expert_used = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
-                ids[it*si1 + iex] : INT_MAX;
-            if (expert_used < 0) {
+            const bool valid_slot = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens;
+            int expert_used = valid_slot ? ids[it*si1 + iex] : INT_MAX;
+            if (valid_slot && (expert_used < 0 || expert_used >= (int) gridDim.x)) {
+                if (write_inverse && expert == 0) {
+                    ids_src1[it*n_expert_used + iex] = -1;
+                }
                 expert_used = INT_MAX; // masked / expert-parallel window: routed elsewhere, never matches
             }
             nex_prev += expert_used < expert;
@@ -232,12 +238,14 @@ static void launch_mm_ids_helper(
     const size_t max_store_bytes = size_t(n_tokens) * size_t(n_expert_used_var) * sizeof(mm_ids_helper_store);
     const bool use_smem = max_store_bytes <= smpbo;
     const size_t nbytes_shared = use_smem ? max_store_bytes : 0;
-    // Slots routed to another device (expert-parallel window) produce no compact row, so the maps are not fully
-    // written: the inverse map marks such slots -1, and the forward map's unused tail points at row 0 so the
-    // consumers that walk all n_tokens*n_expert_used rows (the activation quantizers) gather a valid row.
-    CUDA_CHECK(cudaMemsetAsync(ids_src1, write_inverse ? 0xFF : 0, (size_t) n_tokens*n_expert_used_var*sizeof(int32_t), stream));
-    mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
-        (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse, use_smem);
+    // When write_inverse is true, mm_ids_helper writes every slot directly (-1 for masked/OOB slots in block 0),
+    // avoiding a cudaMemsetAsync stall before every MoE layer. For the forward map, zero the unused tail so
+    // activation quantizers that walk all n_tokens*n_expert_used rows gather a valid row.
+    if (!write_inverse) {
+        CUDA_CHECK(cudaMemsetAsync(ids_src1, 0, (size_t) n_tokens*n_expert_used_var*sizeof(int32_t), stream));
+    }
+    mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>(
+        ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse, use_smem);
 }
 
 void ggml_cuda_launch_mm_ids_helper(
@@ -271,10 +279,181 @@ void ggml_cuda_launch_mm_ids_helper(
     }
 }
 
+static __global__ void mm_ids_hist_blocks(
+        const int32_t * __restrict__ ids,
+        int32_t * __restrict__ block_counts,
+        const int pairs,
+        const int n_experts,
+        const int n_expert_used,
+        const int si1) {
+    extern __shared__ int32_t s_cnt[];
+    const int tid = threadIdx.x;
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        s_cnt[e] = 0;
+    }
+    __syncthreads();
+
+    const int nblocks = gridDim.x;
+    const int chunk   = (pairs + nblocks - 1) / nblocks;
+    const int start   = blockIdx.x * chunk;
+    const int stop    = min(pairs, start + chunk);
+
+    for (int idx = start + tid; idx < stop; idx += blockDim.x) {
+        const int it  = idx / n_expert_used;
+        const int iex = idx % n_expert_used;
+        const int e   = ids[it * si1 + iex];
+        if (e >= 0 && e < n_experts) {
+            atomicAdd(&s_cnt[e], 1);
+        }
+    }
+    __syncthreads();
+
+    int32_t * dst = block_counts + blockIdx.x * n_experts;
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        dst[e] = s_cnt[e];
+    }
+}
+
+static __global__ void mm_ids_prefix_blocks(
+        int32_t * __restrict__ block_counts,
+        int32_t * __restrict__ expert_bounds,
+        const int nblocks,
+        const int n_experts) {
+    extern __shared__ int32_t s_tot[];
+    const int tid = threadIdx.x;
+
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        int32_t sum = 0;
+        for (int b = 0; b < nblocks; ++b) {
+            const int32_t c = block_counts[b * n_experts + e];
+            block_counts[b * n_experts + e] = sum;
+            sum += c;
+        }
+        s_tot[e] = sum;
+    }
+    __syncthreads();
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (n_experts <= 256 && blockDim.x == 256) {
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        int32_t v = tid < n_experts ? s_tot[tid] : 0;
+        const int32_t orig = v;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int32_t up = __shfl_up_sync(0xffffffff, v, off);
+            if (lane >= off) {
+                v += up;
+            }
+        }
+        __shared__ int32_t s_warp[8];
+        if (lane == 31) {
+            s_warp[warp] = v;
+        }
+        __syncthreads();
+        int32_t warp_off = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp) {
+                warp_off += s_warp[w];
+            }
+        }
+        if (tid < n_experts) {
+            expert_bounds[tid] = v - orig + warp_off;
+        }
+        if (tid == n_experts - 1) {
+            expert_bounds[n_experts] = v + warp_off;
+        }
+    } else
+#endif
+    if (tid == 0) {
+        int32_t running = 0;
+        for (int e = 0; e < n_experts; ++e) {
+            expert_bounds[e] = running;
+            running += s_tot[e];
+        }
+        expert_bounds[n_experts] = running;
+    }
+    __syncthreads();
+
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        const int32_t base = expert_bounds[e];
+        for (int b = 0; b < nblocks; ++b) {
+            block_counts[b * n_experts + e] += base;
+        }
+    }
+}
+
+static __global__ void mm_ids_scatter_blocks(
+        const int32_t * __restrict__ ids,
+        const int32_t * __restrict__ block_offsets,
+        const int32_t * __restrict__ expert_bounds,
+        int32_t * __restrict__ ids_src1,
+        int32_t * __restrict__ ids_dst,
+        const int pairs,
+        const int n_experts,
+        const int n_expert_used,
+        const int nchannels_y,
+        const int si1,
+        const int sis1,
+        const bool write_inverse) {
+    extern __shared__ int32_t s_off[];
+    const int tid = threadIdx.x;
+    const int32_t * src_off = block_offsets + blockIdx.x * n_experts;
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        s_off[e] = src_off[e];
+    }
+    __syncthreads();
+
+    const int nblocks = gridDim.x;
+    const int chunk   = (pairs + nblocks - 1) / nblocks;
+    const int start   = blockIdx.x * chunk;
+    const int stop    = min(pairs, start + chunk);
+
+    for (int idx = start + tid; idx < stop; idx += blockDim.x) {
+        const int it  = idx / n_expert_used;
+        const int iex = idx % n_expert_used;
+        const int e   = ids[it * si1 + iex];
+        if (e >= 0 && e < n_experts) {
+            const int32_t pos = atomicAdd(&s_off[e], 1);
+            ids_dst[pos] = idx;
+            if (write_inverse) {
+                ids_src1[idx] = pos;
+            } else {
+                ids_src1[pos] = it * sis1 + iex % nchannels_y;
+            }
+        } else if (write_inverse) {
+            ids_src1[idx] = -1;
+        }
+    }
+
+    if (!write_inverse) {
+        const int32_t valid_total = expert_bounds[n_experts];
+        for (int idx = valid_total + blockIdx.x * blockDim.x + tid; idx < pairs; idx += gridDim.x * blockDim.x) {
+            ids_src1[idx] = 0;
+        }
+    }
+}
+
 void ggml_cuda_launch_mm_ids_helper(
         ggml_cuda_pool & pool,
         const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds,
         int n_experts, int n_tokens, int n_expert_used, int nchannels_y, int si1, int sis1, bool write_inverse, cudaStream_t stream) {
+    const int pairs = n_tokens * n_expert_used;
+    if (n_experts >= 32 && n_experts <= 1024 && pairs >= 1024) {
+        const int nblocks = std::min(64, (pairs + 255) / 256);
+        const size_t smem = size_t(n_experts) * sizeof(int32_t);
+        ggml_cuda_pool_alloc<int32_t> block_counts(pool, size_t(nblocks) * size_t(n_experts));
+        mm_ids_hist_blocks<<<nblocks, 256, smem, stream>>>(
+            ids, block_counts.get(), pairs, n_experts, n_expert_used, si1);
+        mm_ids_prefix_blocks<<<1, 256, smem, stream>>>(
+            block_counts.get(), expert_bounds, nblocks, n_experts);
+        mm_ids_scatter_blocks<<<nblocks, 256, smem, stream>>>(
+            ids, block_counts.get(), expert_bounds, ids_src1, ids_dst,
+            pairs, n_experts, n_expert_used, nchannels_y, si1, sis1, write_inverse);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 #if defined(GGML_CUDA_USE_CUB) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     // Long 512-expert batches otherwise scan every route once per expert.
     // Stable radix sorting preserves token/slot order within each expert.

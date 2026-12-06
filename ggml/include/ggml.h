@@ -753,6 +753,8 @@ extern "C" {
         GGML_OP_OPT_STEP_SGD,
 
         GGML_OP_GLU,
+
+        GGML_OP_KQ_MASK_POS,
         GGML_OP_HOST_FEED,
 
         GGML_OP_COUNT,
@@ -2898,13 +2900,36 @@ extern "C" {
             struct ggml_tensor  * a,
             int                   direction);
 
+    // Build causal / SWA KQ attention mask [n_kv, n_tokens, 1, 1] (F16 or F32) directly from
+    // 1D I32 key positions k_pos[n_kv] (-1 = empty/masked) and query positions q_pos[n_tokens].
+    // swa_type matches llama_swa_type: 0=NONE, 1=STANDARD, 2=CHUNKED, 3=SYMMETRIC.
+    GGML_API struct ggml_tensor * ggml_kq_mask_pos(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * k_pos,
+            struct ggml_tensor  * q_pos,
+            enum ggml_type        type,
+            int32_t               n_swa,
+            int32_t               swa_type,
+            int32_t               causal);
+
+    // Build relative position distance index matrix [n_kv, n_tokens] (I32) directly from
+    // 1D I32 key positions k_pos[n_kv] (-1 = empty) and query positions q_pos[n_tokens]:
+    // dst[i, j] = (k_pos[j] >= 0 && q_pos[i] >= k_pos[j] && q_pos[i] - k_pos[j] < extent)
+    //           ? (q_pos[i] - k_pos[j]) : extent.
+    GGML_API struct ggml_tensor * ggml_rel_pos_matrix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * k_pos,
+            struct ggml_tensor  * q_pos,
+            int32_t               extent);
+
     // Host feed: data a host thread produces while the graph runs, without splitting the graph.
     // The producer writes slot seq % n_slot of a ring and publishes seq; GGML_OP_HOST_FEED waits for
     // that seq, copies the slot into its result and acknowledges it. The ring lives in host memory that
     // every consuming device maps at the same address (pinned memory under unified addressing).
     // A consumer is a device index, the CPU backend is GGML_HOST_FEED_CPU; a slot is reused only once
     // every consumer that ever ran an op on the feed has acknowledged it. A consumer that leaves a slot
-    // unacknowledged for ~30 s is dropped from that rule until its next launch registers it again.
+    // unacknowledged for ~30 s is dropped from that rule until its next eager launch registers it again
+    // (CUDA graph replay does not run the host-side registration).
 #define GGML_HOST_FEED_MAX_SLOTS     8
 #define GGML_HOST_FEED_MAX_CONSUMERS 32
 #define GGML_HOST_FEED_CPU           (GGML_HOST_FEED_MAX_CONSUMERS - 1)

@@ -94,6 +94,17 @@ struct ggml_backend_meta_device_context {
     }
 };
 
+// The model's name-based split rule for t, as registered on the meta device dev.
+static ggml_backend_meta_split_state ggml_backend_meta_user_split_state(ggml_backend_dev_t dev, const ggml_tensor * t) {
+    GGML_ASSERT(ggml_backend_dev_is_meta(dev));
+    const ggml_backend_meta_device_context * dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+    return dev_ctx->get_split_state(t, dev_ctx->get_split_state_ud);
+}
+
+static ggml_backend_dev_t ggml_backend_meta_buffer_device(ggml_backend_buffer_t buf) {
+    return ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
+}
+
 static const char * ggml_backend_meta_device_get_name(ggml_backend_dev_t dev) {
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
@@ -1118,9 +1129,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_calculate_split_st
 
     // The model's name-based split rules, as registered on the meta device.
     auto user_split_state = [&](const ggml_tensor * t) -> ggml_backend_meta_split_state {
-        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
-        const ggml_backend_meta_device_context * dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
-        return dev_ctx->get_split_state(t, dev_ctx->get_split_state_ud);
+        return ggml_backend_meta_user_split_state(ggml_backend_meta_buffer_device(tensor->buffer), t);
     };
 
     auto calculate_split_state = [&]() -> ggml_backend_meta_split_state {
@@ -1377,6 +1386,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_calculate_split_st
             case GGML_OP_DSV4_HC_COMB:
             case GGML_OP_DSV4_HC_PRE:
             case GGML_OP_DSV4_HC_POST:
+            case GGML_OP_DSV4_HC_MIX:
+            case GGML_OP_KQ_MASK_POS:
             case GGML_OP_HOST_FEED: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
@@ -2039,6 +2050,22 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
             const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
             ggml_backend_tensor_get(simple_tensor, data, offset, size);
         } break;
+        case GGML_BACKEND_SPLIT_AXIS_DISJOINT: {
+            // every row is non-zero on one device and never all-reduced in place: the value is the sum of the devices
+            GGML_ASSERT(tensor->type == GGML_TYPE_F32);
+            GGML_ASSERT(offset % sizeof(float) == 0);
+            GGML_ASSERT(size   % sizeof(float) == 0);
+            const size_t n_values = size / sizeof(float);
+            ggml_backend_tensor_get(ggml_backend_meta_buffer_simple_tensor(tensor, 0), data, offset, size);
+            float * sum = (float *) data;
+            std::vector<float> tmp(n_values);
+            for (size_t j = 1; j < n_bufs; j++) {
+                ggml_backend_tensor_get(ggml_backend_meta_buffer_simple_tensor(tensor, j), tmp.data(), offset, size);
+                for (size_t i = 0; i < n_values; i++) {
+                    sum[i] += tmp[i];
+                }
+            }
+        } break;
         default: {
             GGML_ABORT("fatal error");
         }
@@ -2318,6 +2345,9 @@ struct ggml_backend_meta_context {
     };
     std::vector<step_record> step_records;
     ggml_backend_meta_thread_pool pool; // per-device launch/issue workers
+    // EXP GGML_CUDA_GRAPH_STATS: computes, subgraph rebuilds and their host time
+    uint64_t stats_calls = 0, stats_rebuilds = 0, stats_nodes = 0;
+    int64_t  stats_us = 0, stats_us_rebuild = 0;
     uint64_t                 step_last_sig    = 0;
     int                      step_same_sig    = 0;   // consecutive computes with the same signature (warmup)
     // sightings per signature over the whole run: a decode-class shape that recurs non-consecutively (the
@@ -2525,6 +2555,11 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
             const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
             ggml_backend_tensor_get_async(simple_backend, simple_tensor, data, offset, size);
         } break;
+        case GGML_BACKEND_SPLIT_AXIS_DISJOINT: {
+            // e.g. routed host experts feeding a bias add on the CPU: reduced on the host
+            ggml_backend_synchronize(backend);
+            ggml_backend_tensor_get(tensor, data, offset, size);
+        } break;
         default: {
             GGML_ABORT("fatal error");
         }
@@ -2626,7 +2661,30 @@ static uint64_t ggml_backend_meta_step_sig(ggml_backend_meta_context * backend_c
     return sig;
 }
 
+static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t backend, struct ggml_cgraph * cgraph);
+
+// EXP GGML_CUDA_GRAPH_STATS=N: every N/8 computes, log the meta host time and how often the subgraphs are rebuilt
 static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+    static const int every = [] { const char * e = getenv("GGML_CUDA_GRAPH_STATS"); return e ? std::max(1, atoi(e) / 8) : 0; }();
+    if (every <= 0) {
+        return ggml_backend_meta_graph_compute_impl(backend, cgraph);
+    }
+    auto * ctx = (ggml_backend_meta_context *) backend->context;
+    const int64_t t0 = ggml_time_us();
+    const enum ggml_status status = ggml_backend_meta_graph_compute_impl(backend, cgraph);
+    ctx->stats_us += ggml_time_us() - t0;
+    ctx->stats_nodes += cgraph->n_nodes;
+    if (++ctx->stats_calls % every == 0) {
+        GGML_LOG_INFO("meta graph stats ctx %03x: calls %" PRIu64 " avg nodes %" PRIu64 " host %.1f ms (%.2f ms/call) rebuilds %" PRIu64 " %.1f ms subgraphs %zu\n",
+            (unsigned) (((uintptr_t) ctx >> 4) & 0xfff), ctx->stats_calls, ctx->stats_nodes / ctx->stats_calls, ctx->stats_us / 1e3, ctx->stats_us / 1e3 / ctx->stats_calls,
+            ctx->stats_rebuilds, ctx->stats_us_rebuild / 1e3, ctx->n_subgraphs);
+        ctx->stats_calls = ctx->stats_rebuilds = ctx->stats_nodes = 0;
+        ctx->stats_us = ctx->stats_us_rebuild = 0;
+    }
+    return status;
+}
+
+static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     // A CPU split can leave metadata-only views in this graph, including views
     // of computed embeddings. They have no per-device shards or GPU work.
     const auto is_host_view = [](const ggml_tensor * node) {
@@ -2742,7 +2800,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         assert(needs_rebuild);
     }
 
+    const int64_t t_rebuild = ggml_time_us();
     if (needs_rebuild) {
+        backend_ctx->stats_rebuilds++;
         size_t n_subgraphs  = 0;
         size_t max_tmp_size = 0;
         size_t min_reduce   = SIZE_MAX;
@@ -3043,6 +3103,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 cgraph_ij->uid = ggml_graph_next_uid();
             }
         }
+        backend_ctx->stats_us_rebuild += ggml_time_us() - t_rebuild;
     }
 
     size_t iga = 0; // i graph aux
@@ -3215,7 +3276,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         // subgraphs — the one-shot reduce synchronizes the ranks on-device, so there is no thread spawn/join per
         // subgraph and a slow issuer no longer stalls the others. A message the per-rank path cannot take (the
         // collective fallback) makes every thread rendezvous; the last to arrive issues it for all ranks.
-        if (n_backends > 2 &&
+        // EXP GGML_META_PAIR_THREADS=1: two devices get issuer threads too (the EXL3 peer lane has each device's
+        // stream wait on the other's launch, which one sequential issuer can deadlock on a host sync)
+        static const size_t thread_min = getenv("GGML_META_PAIR_THREADS") && atoi(getenv("GGML_META_PAIR_THREADS")) != 0 ? 1 : 2;
+        if (n_backends > thread_min &&
                 backend_ctx->comm_ctx != nullptr && backend_ctx->comm_allreduce_rank != nullptr) {
             const size_t n_sub = backend_ctx->n_subgraphs;
             std::vector<std::vector<ggml_tensor *>> boundary(n_sub);
@@ -3311,7 +3375,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             return collective_status;
         }
         for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
-            if (n_backends > 2) {
+            if (n_backends > thread_min) {
                 std::vector<std::thread> workers;
                 workers.reserve(n_backends - 1);
                 for (size_t j = 1; j < n_backends; j++) {
@@ -3393,9 +3457,15 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 }
             }
             if (capturable) {
-                size_t n_began = 0;
+                // Snapshot each rank's epoch before any rank begins capture so a concurrent
+                // weight-buffer upload between ranks cannot yield mismatched per-rank step graphs.
+                std::vector<uint64_t> pre_epochs(n_backends, 0);
                 for (size_t j = 0; j < n_backends; j++) {
                     backend_ctx->step_wait_uploads(backend_ctx->backend_configs[j].backend);
+                    pre_epochs[j] = backend_ctx->step_epoch(backend_ctx->backend_configs[j].backend);
+                }
+                size_t n_began = 0;
+                for (size_t j = 0; j < n_backends; j++) {
                     if (!backend_ctx->step_capture_begin(backend_ctx->backend_configs[j].backend)) {
                         break;
                     }
@@ -3423,22 +3493,28 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 for (size_t j = 0; j < n_began; j++) {
                     capture_ok = capture_ok && steps[j] != nullptr;
                 }
+                bool epoch_moved = false;
+                if (capture_ok) {
+                    for (size_t j = 0; j < n_backends; j++) {
+                        if (backend_ctx->step_epoch(backend_ctx->backend_configs[j].backend) != pre_epochs[j]) {
+                            epoch_moved = true;
+                            break;
+                        }
+                    }
+                }
                 ggml_backend_meta_context::step_record rec;
                 rec.steps = steps;
                 if (status != GGML_STATUS_SUCCESS) {
                     backend_ctx->step_record_free(rec);
                     return status;
                 }
-                if (capture_ok) {
+                if (capture_ok && !epoch_moved) {
                     // keep the recent shapes (decode at each KV size, prefill chunks, batches with a slot
                     // missing all alternate in a server); evict the least recently used
                     rec.sig   = step_sig;
                     rec.valid = true;
                     rec.nodes = cgraph->n_nodes;
-                    rec.epochs.resize(n_backends);
-                    for (size_t j = 0; j < n_backends; j++) {
-                        rec.epochs[j] = backend_ctx->step_epoch(backend_ctx->backend_configs[j].backend);
-                    }
+                    rec.epochs = std::move(pre_epochs);
                     backend_ctx->step_record_add(std::move(rec));
                     if (getenv("GGML_META_DEBUG") != nullptr) {
                         fprintf(stderr, "ggml_backend_meta: recorded step graph for signature %016" PRIx64 " (%zu subgraphs x %zu devices, %zu records, %d GGML nodes)\n",
@@ -3455,14 +3531,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     // fall through: execute uncaptured
                 } else {
                     backend_ctx->step_record_free(rec);
-                    ggml_backend_meta_context::step_record bad;
-                    bad.sig   = step_sig;
-                    bad.valid = false;
-                    bad.steps.assign(n_backends, nullptr);
-                    bad.epochs.assign(n_backends, 0);
-                    backend_ctx->step_record_add(std::move(bad));
+                    if (!epoch_moved) {
+                        ggml_backend_meta_context::step_record bad;
+                        bad.sig   = step_sig;
+                        bad.valid = false;
+                        bad.steps.assign(n_backends, nullptr);
+                        bad.epochs.assign(n_backends, 0);
+                        backend_ctx->step_record_add(std::move(bad));
+                    }
                     if (getenv("GGML_META_DEBUG") != nullptr) {
-                        fprintf(stderr, "ggml_backend_meta: step capture unavailable for signature %016" PRIx64 " (fallback all-reduce or capture error)\n", step_sig);
+                        fprintf(stderr, "ggml_backend_meta: step capture unavailable for signature %016" PRIx64 " (%s)\n",
+                                step_sig, epoch_moved ? "epoch changed during capture" : "fallback all-reduce or capture error");
                     }
                     // the captured attempt executed nothing: run for real below
                 }

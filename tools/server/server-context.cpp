@@ -1006,6 +1006,16 @@ static bool server_mmproj_defer_restore(
         tokens.find_next_media_chunk(processed - 1).first != nullptr;
 }
 
+// cache_reuse shifts the attention KV of the target and the draft; a recurrent state cannot follow the splice
+static bool server_can_splice_cache(llama_context * ctx_tgt, llama_context * ctx_dft) {
+    const auto can_splice = [](llama_context * ctx) {
+        const llama_model * model = llama_get_model(ctx);
+        return llama_memory_can_shift(llama_get_memory(ctx)) &&
+               !llama_model_is_recurrent(model) && !llama_model_is_hybrid(model);
+    };
+    return can_splice(ctx_tgt) && (!ctx_dft || can_splice(ctx_dft));
+}
+
 // The dynamic VBR runtime controller flips KV tensor types in place as the context fills; state
 // save/restore, context checkpoints and cache reuse all assume a fixed cache layout and would
 // restore/reuse bytes under the wrong tier. Gate them off whenever the controller can arm.
@@ -1335,13 +1345,19 @@ static bool server_preflight_dflash2(common_params & params) {
     return true;
 }
 
+static bool is_shared_block_diffusion_type(common_speculative_type type) {
+    return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+           type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+}
+
+static bool has_shared_block_diffusion_draft(const common_params_speculative & spec) {
+    return spec.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
+           spec.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+}
+
 static server_shared_draft_device_config server_prepare_shared_draft_devices(const common_params & params) {
     server_shared_draft_device_config result;
-    const auto & types = params.speculative.types;
-    const bool has_shared_draft =
-        std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != types.end() ||
-        std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != types.end();
-    if (!has_shared_draft) {
+    if (!has_shared_block_diffusion_draft(params.speculative)) {
         return result;
     }
 
@@ -1899,6 +1915,7 @@ struct server_slot {
 
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
+    bool backend_sampling_attached = false;
     server_cache_destruction_observer * destruction_obs = nullptr;
     server_retention_sidecar_store * retention_obs = nullptr;
     server_cache_lease_table * lease_obs = nullptr;
@@ -2348,29 +2365,21 @@ struct server_slot {
                 live_pos_max + 1 != token_pos_next) {
                 return false;
             }
-            // The public getter may prefer a backend-sampled/top-k row whose
-            // valid prefix is smaller than n_vocab.  Persistent frontier
-            // authority must always copy the full raw pre-sampler row.
-            if (ctx_tgt->get_sampled_logits_ith(output_index) != nullptr) {
-                SLT_DBG(*this, "%s",
-                    "frontier logits unavailable: backend-sampled row is not raw authority\n");
-                return false;
-            }
-            const float * logits = ctx_tgt->get_logits_ith(output_index);
-            if (!logits) {
+            // Always capture the complete raw pre-sampler vocabulary row. When
+            // host logits transfer was skipped (GPU target-argmax or backend
+            // sampling), copy_raw_logits_ith reads the single terminal row on
+            // demand from the device logits tensor.
+            std::vector<float> captured((size_t(n_vocab)));
+            if (!ctx_tgt->copy_raw_logits_ith(output_index, captured.data())) {
                 SLT_DBG(*this,
-                        "frontier logits unavailable: vocab=%d raw=%d prompt=%d media=%d\n",
-                        n_vocab, logits != nullptr,
-                        prompt.n_tokens(), prompt.tokens.has_media());
+                        "frontier logits unavailable: vocab=%d prompt=%d media=%d\n",
+                        n_vocab, prompt.n_tokens(), prompt.tokens.has_media());
                 return false;
             }
             std::array<uint8_t, 32> digest = {};
             if (!prompt.tokens.retention_token_digest(digest)) {
                 return false;
             }
-            std::vector<float> captured((size_t(n_vocab)));
-            std::memcpy(captured.data(), logits,
-                        captured.size()*sizeof(float));
             if (!std::all_of(captured.begin(), captured.end(),
                     [](float value) { return std::isfinite(value); })) {
                 return false;
@@ -2843,6 +2852,7 @@ struct server_slot {
 
         n_predict_max = -1;
 
+        backend_sampling_attached = false;
         llama_set_sampler(ctx_tgt, id, nullptr);
 
         // clear alora start
@@ -3010,7 +3020,7 @@ struct server_slot {
         generated_token_probs.push_back(token);
     }
 
-    int get_n_draft_max() const {
+    int get_n_draft_max(bool keep_fixed_block = false) const {
         GGML_ASSERT(task);
 
         if (!can_speculate()) {
@@ -3030,7 +3040,12 @@ struct server_slot {
         int n_draft_max = common_speculative_n_max(get_spec(), task->params.speculative);
         n_draft_max = std::min(n_draft_max, n_ctx - prompt.n_tokens() - 2);
 
-        if (n_remaining() > 0) {
+        // For fixed-block CUDA-graphed drafters (DSpark / DFlash), shrinking
+        // n_draft_max near n_predict forces new target verify batch sizes (e.g.
+        // T=7, 4, 2), each triggering a ~20-25 ms graph reallocation and eager
+        // launch stall. Keep the full block and truncate accepted tokens to
+        // n_remaining() during post_decode instead.
+        if (n_remaining() > 0 && !(keep_fixed_block && (stats.n_draft_verif_steps > 0 || n_remaining() > 1))) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
         }
 
@@ -3514,6 +3529,7 @@ struct server_slot {
             if (!llama_memory_try_seq_cp(llama_get_memory(ctx_dft), id, other.id, -1, -1)) {
                 return false;
             }
+            llama_dspark_f_rnn_seq_cp(ctx_dft, id, other.id);
         }
 
         common_speculative_sequence_transition(
@@ -8228,7 +8244,7 @@ private:
                 (type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP &&
                  type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE &&
                  type != COMMON_SPECULATIVE_TYPE_DFLASH &&
-                 type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)) { return {}; }
+                 !is_shared_block_diffusion_type(type))) { return {}; }
             selected = type;
         }
         return selected;
@@ -8301,7 +8317,7 @@ private:
         const bool mtp = *draft_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
                          *draft_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
         const bool dflash = *draft_type == COMMON_SPECULATIVE_TYPE_DFLASH;
-        const bool shared_dflash = *draft_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+        const bool shared_dflash = is_shared_block_diffusion_type(*draft_type);
         const bool drafting = mtp || dflash || shared_dflash;
         auto * draft_ctx = dflash ? ctx_dft_shared.get() : ctx_dft.get();
         if (drafting != bool(draft_ctx) || drafting != dst.can_speculate()) { return; }
@@ -8860,7 +8876,7 @@ private:
 
         mtp_was_active_before_swap = ctx_dft != nullptr && !model_dft;
         external_draft_was_active_before_swap = ctx_dft != nullptr && model_dft &&
-            params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+            has_shared_block_diffusion_draft(params_base.speculative);
         try {
             unbind_slots_from_draft_context();
             ctx_dft.reset();
@@ -9978,7 +9994,7 @@ private:
         // the auto-fit advertise a context that leaves no room for the image phase.
         if (params_base.mmproj_gpu_swap && has_mmproj && has_draft &&
             params_base.fit_params && params_base.n_ctx == 0 &&
-            params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)) {
+            has_shared_block_diffusion_draft(params_base.speculative)) {
             const auto target_devices = server_target_fit_devices(params_base);
             auto mparams_gpu = make_mmproj_params(true);
             const auto mmproj_mem = mtmd_get_memory_usage(mmproj_path.c_str(), mparams_gpu).backend_mem_usage;
@@ -10391,13 +10407,20 @@ private:
             params_dft.n_ctx        = params_spec.n_ctx == 0 ? llama_n_ctx_seq(ctx_tgt) : params_spec.n_ctx;
             params_dft.n_batch      = params_dft.n_ctx;
 
-            // SPLIT_MODE_TENSOR is target-only: drafter archs have no meta split rules, and the
-            // hidden-state feed runs through host buffers anyway — run the drafter as a normal
-            // (layer-split or pinned) model; pin with --spec-draft-device to keep it on one GPU
+            // SPLIT_MODE_TENSOR is target-only: drafter archs have no meta split rules.
+            // Pin DFlash/DSpark drafters (which require single-GPU staging) to main_gpu
+            // when the user did not explicitly specify draft devices; keep layer split
+            // for arbitrary external drafters that may span multiple GPUs.
             if (params_dft.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
-                params_dft.split_mode = LLAMA_SPLIT_MODE_LAYER;
-                SRV_INF("%s", "tensor-split target: draft model falls back to layer split "
-                        "(use --spec-draft-device to pin it to one GPU)\n");
+                const bool needs_single_gpu_stage =
+                    params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
+                    params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+                const bool pin_main = needs_single_gpu_stage && params_spec.devices.empty();
+                params_dft.split_mode = pin_main ? LLAMA_SPLIT_MODE_NONE : LLAMA_SPLIT_MODE_LAYER;
+                SRV_INF("%s", pin_main
+                        ? "tensor-split target: DFlash/DSpark draft model pinned to main GPU (SPLIT_MODE_NONE)\n"
+                        : "tensor-split target: draft model falls back to layer split "
+                          "(use --spec-draft-device to pin it to one GPU)\n");
             }
 
             auto mparams_dft = common_model_params_to_llama(params_dft);
@@ -10456,8 +10479,7 @@ private:
             // sidecars run plain block-diffusion.
             if (llama_model_dflash_block_size(model_dft.get()) > 0 &&
                 params_base.speculative.type() != COMMON_SPECULATIVE_TYPE_DFLASH &&
-                !params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) &&
-                !params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) {
+                !has_shared_block_diffusion_draft(params_base.speculative)) {
                 char arch_buf[128] = {};
                 llama_model_meta_val_str(model_dft.get(), "general.architecture", arch_buf, sizeof(arch_buf));
                 const std::string arch_dft = arch_buf;
@@ -10479,8 +10501,7 @@ private:
 
             // Shared DFlash2/DSpark host CopySpec in the same multi-sequence owner.
             // Suffix/recycle remain per-slot and cannot yet be composed with it.
-            if (params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
-                params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) {
+            if (has_shared_block_diffusion_draft(params_base.speculative)) {
                 const auto is_unsupported_type = [](common_speculative_type type) {
                     return type == COMMON_SPECULATIVE_TYPE_SUFFIX ||
                            type == COMMON_SPECULATIVE_TYPE_RECYCLE;
@@ -10515,8 +10536,7 @@ private:
                 }
             }
 
-            if (params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
-                params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) {
+            if (has_shared_block_diffusion_draft(params_base.speculative)) {
                 // the shared multi-seq speculative state addresses drafter sequences by
                 // slot id, so the drafter context needs one sequence per server slot
                 params_dft.n_parallel = params_base.n_parallel;
@@ -10628,8 +10648,7 @@ private:
             // layer placement leaves the target tensor on a foreign device.
             if ((spec_mtp && !combined_external_and_mtp) ||
                 params_base.speculative.type() == COMMON_SPECULATIVE_TYPE_DFLASH ||
-                params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
-                params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) {
+                has_shared_block_diffusion_draft(params_base.speculative)) {
                 llama_model_share_tensors(model_dft.get(), llama_get_model(ctx_tgt));
             }
 
@@ -10637,15 +10656,12 @@ private:
             // (it shares tok_embd/output with the target through cparams_dft.ctx_other)
             // and wire the draft params so the shared speculative init below picks the
             // draft-dflash / draft-dspark implementation.
-            if (params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
-                params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) {
-                // Retain owning copies of placement/device vectors for DFlash reloads.
+            if (has_shared_block_diffusion_draft(params_base.speculative)) {
+                // Retain owning copies of placement/device vectors for DFlash/DSpark reloads.
                 // llama_model_params contains pointers into these vectors and cannot be
                 // stored directly across an mmproj swap.
-                if (params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)) {
-                    external_draft_reload_params = params_dft;
-                    external_draft_reload_configured = true;
-                }
+                external_draft_reload_params = params_dft;
+                external_draft_reload_configured = true;
                 params_base.speculative.cparams_dft.n_rs_seq = 0;
                 ctx_dft.reset(llama_init_from_model(model_dft.get(), params_base.speculative.cparams_dft));
                 if (ctx_dft == nullptr) {
@@ -10740,7 +10756,7 @@ private:
             }
 
             const bool external_dflash_swap = model_dft &&
-                params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+                has_shared_block_diffusion_draft(params_base.speculative);
             mmproj_gpu_swap = params_base.mmproj_gpu_swap && (!model_dft || external_dflash_swap);
             // Note: ctx_dft is NOT required here. Without a speculative model, the
             // swap simply keeps mmproj on CPU until an image arrives. External
@@ -10823,19 +10839,6 @@ private:
                 params_base.n_cache_reuse = 0;
                 SRV_WRN("%s\n", "cache_reuse is not supported by this context, it will be disabled");
             }
-        }
-
-        // cache_reuse splices the ATTENTION KV to close the gap left by a mid-prompt edit, but the
-        // recurrent state is a running frontier the splice does not correct: afterwards it still
-        // encodes the pre-splice token sequence, and the position-only checkpoint selector would
-        // pair that stale recurrent state with the spliced attention timeline and silently install
-        // wrong state. llama_memory_can_shift() above reports only the attention child's capability for
-        // hybrid models (recurrent get_can_shift() returns true unconditionally), so the gate does
-        // not catch this. Disable cache_reuse for any recurrent/hybrid model.
-        if (params_base.n_cache_reuse &&
-            (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt))) {
-            params_base.n_cache_reuse = 0;
-            SRV_WRN("%s\n", "cache_reuse is not supported by recurrent/hybrid models (the recurrent state cannot be spliced), it will be disabled");
         }
 
         if (llama_model_n_swa(model_tgt) == 0) {
@@ -10974,6 +10977,18 @@ private:
         // seq_add(). Admit the feature only after the final startup draft owner
         // is known; replacement owners are checked again at recreation time.
         (void) recheck_context_shift_capability(ctx_dft.get(), "startup");
+
+        // cache_reuse splices the ATTENTION KV to close the gap left by a mid-prompt edit, but the
+        // recurrent state is a running frontier the splice does not correct: afterwards it still
+        // encodes the pre-splice token sequence, and the position-only checkpoint selector would
+        // pair that stale recurrent state with the spliced attention timeline and silently install
+        // wrong state. llama_memory_can_shift() reports only the attention child's capability for
+        // hybrid models (recurrent get_can_shift() returns true unconditionally), so it does not
+        // catch this. The splice also shifts the draft, so check it once its startup owner is final.
+        if (params_base.n_cache_reuse && !server_can_splice_cache(ctx_tgt, ctx_dft.get())) {
+            params_base.n_cache_reuse = 0;
+            SRV_WRN("%s\n", "cache_reuse is not supported by recurrent/hybrid models or a draft cache that cannot shift, it will be disabled");
+        }
 
         if (!spec && params_base.speculative.has_synth()) {
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
@@ -11942,6 +11957,11 @@ private:
                 }
             }
         }
+
+        // Configure multi-ubatch raw-logits preservation from the final
+        // effective VBR/slot-save state (after any automatic live_only fallback).
+        ctx_tgt->set_preserve_raw_logits(
+            params_base.vbr_prompt_cache || !params_base.slot_save_path.empty());
 
         if (cache_plan_obs) {
             SRV_INF("%s", "cache-debug enabled: observed cache decisions per request (JSON log + /slots.cache_plan)\n");
@@ -14333,9 +14353,10 @@ private:
 
             bool use_backend_sampling = task.params.sampling.backend_sampling;
 
-            // VBR exact-frontier reuse requires the complete raw vocabulary
-            // row. Backend sampling exposes only its selected/candidate tail.
-            use_backend_sampling &= !params_base.vbr_prompt_cache;
+            // VBR exact-frontier reuse captures the terminal raw vocabulary row
+            // via copy_raw_logits_ith() on demand from the device logits tensor
+            // (single-slot batches never overwrite a prior ubatch's raw logits).
+            use_backend_sampling &= !(params_base.vbr_prompt_cache && params_base.n_parallel > 1);
 
             // TODO: speculative decoding requires multiple samples per batch - not supported yet
             use_backend_sampling &= !slot.can_speculate();
@@ -14348,8 +14369,9 @@ private:
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
-                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+                slot.backend_sampling_attached = llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
+                slot.backend_sampling_attached = false;
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
             }
 
@@ -14363,6 +14385,8 @@ private:
                 slot.spec_synth_rng.seed(seed);
             }
         } else {
+            slot.backend_sampling_attached = false;
+            llama_set_sampler(ctx_tgt, slot.id, nullptr);
             slot.smpl.reset();
         }
 
@@ -14751,7 +14775,7 @@ private:
         llama_token id = LLAMA_TOKEN_NULL;
         {
             scoped_timer timer(t_sampl, n_sampl);
-            id = common_sampler_sample_from_logits(
+            id = common_sampler_sample_from_raw_logits(
                 slot.smpl.get(), slot.frontier_logits.values.data(),
                 slot.frontier_logits.values.size());
         }
@@ -20215,11 +20239,23 @@ private:
                 ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
                 recurrent_expansion.retry_deferred);
         };
+        // Keep fixed-block drafting across n_predict tail only when rollback cannot overwrite
+        // co-batched logit mappings (no recurrent backup re-decode), no terminal frontier capture
+        // is requested, and dynamic VBR cannot demote committed KV across a watermark boundary.
+        const bool keep_fixed_draft_block =
+            (params_base.speculative.type() == COMMON_SPECULATIVE_TYPE_DFLASH ||
+             has_shared_block_diffusion_draft(params_base.speculative)) &&
+            !(needs_reeval && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS) &&
+            !params_base.vbr_dynamic() &&
+            !params_base.vbr_prompt_cache &&
+            params_base.slot_save_path.empty();
+
         if (ctx_dft_shared) {
             int n_drafting = 0;
             for (const auto & slot : slots) {
                 if (!speculation_deferred() &&
-                    slot.state == SLOT_STATE_GENERATING && slot.can_speculate() && slot.get_n_draft_max() > 0) {
+                    slot.state == SLOT_STATE_GENERATING && slot.can_speculate() &&
+                    slot.get_n_draft_max(keep_fixed_draft_block) > 0) {
                     n_drafting++;
                 }
             }
@@ -20232,7 +20268,8 @@ private:
 
                 for (auto & slot : slots) {
                     if (!speculation_deferred() &&
-                        slot.state == SLOT_STATE_GENERATING && slot.can_speculate() && slot.get_n_draft_max() > 0) {
+                        slot.state == SLOT_STATE_GENERATING && slot.can_speculate() &&
+                        slot.get_n_draft_max(keep_fixed_draft_block) > 0) {
                         batch_specs.push_back(slot.get_spec());
                         batch_id_lasts.push_back(slot.sampled);
                         batch_slot_ids.push_back(slot.id);
@@ -20254,16 +20291,14 @@ private:
             }
         }
 
+        const bool shared_block_diffusion =
+            has_shared_block_diffusion_draft(params_base.speculative);
         const bool shared_model_draft =
             params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE) ||
             params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3) ||
             params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP) ||
             params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) ||
-            params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
-            params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
-        const bool shared_block_diffusion =
-            params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
-            params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+            shared_block_diffusion;
 
         // Shared model drafters accept one armed descriptor per sequence. Arm every
         // generating slot before invoking the shared implementation so both draft and
@@ -20276,7 +20311,7 @@ private:
                 if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate()) {
                     continue;
                 }
-                const int n_draft_max = speculation_deferred() ? 0 : slot.get_n_draft_max();
+                const int n_draft_max = speculation_deferred() ? 0 : slot.get_n_draft_max(keep_fixed_draft_block);
                 if (n_draft_max <= 0) {
                     continue;
                 }
@@ -20333,7 +20368,7 @@ private:
                 return;
             }
 
-            const int n_draft_max = speculation_deferred() ? 0 : slot.get_n_draft_max();
+            const int n_draft_max = speculation_deferred() ? 0 : slot.get_n_draft_max(keep_fixed_draft_block);
             if (n_draft_max > 0) {
                 const int64_t t_draft_slot_start = ggml_time_us();
 
@@ -20656,8 +20691,8 @@ private:
 
                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
 
-                                const bool can_cache_reuse =
-                                    llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
+                                // a request-level n_cache_reuse bypasses the startup gate; the splice shifts the draft too
+                                const bool can_cache_reuse = server_can_splice_cache(ctx_tgt, ctx_dft.get()) &&
                                     !slot.prompt.tokens.has_mtmd;
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {
@@ -22132,11 +22167,14 @@ private:
                                     params_base.speculative.uses_mtp_as_primary_drafter());
                             const bool mtp_checkpoint_required =
                                 checkpoint_policy.require_complete_draft_and_state;
-                            // An empty DFlash2 sequence needs its complete draft
-                            // image (including retained SWA), not just target RS.
-                            const bool capture_dflash = active_prefix_enabled() && slot.can_speculate() &&
+                            // An empty DFlash2/DSpark sequence needs its complete draft
+                            // image (including retained SWA), not just target RS. Capture
+                            // it for both single-slot (-np 1) and multi-slot checkpoints
+                            // whenever ctx_dft is synchronized to pos_max (checked below).
+                            const auto active_draft_type = active_prefix_draft_type();
+                            const bool capture_dflash = ctx_dft != nullptr && slot.can_speculate() &&
                                 !slot.prompt.tokens.has_media() &&
-                                active_prefix_draft_type() == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+                                (active_draft_type && is_shared_block_diffusion_type(*active_draft_type));
                             const bool capture_draft = checkpoint_policy.capture_draft || capture_dflash;
                             std::vector<uint8_t> spec_state;
                             const bool mtp_state_ready = !mtp_checkpoint_required ||
@@ -22672,16 +22710,17 @@ private:
         const common_speculative_type spec_type = params_base.speculative.type();
         const bool spec_type_target_argmax =
             spec_type == COMMON_SPECULATIVE_TYPE_DFLASH ||
-            spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
-            spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
-            spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+            is_shared_block_diffusion_type(spec_type) ||
+            spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+            spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
         // Tensor split shards result_output across the vocabulary axis. Its Meta
         // backend cannot reduce GGML_OP_ARGMAX across that axis, so keep the ordinary
         // host-logits verifier there; this tail is only an optional transfer shortcut.
         if (params_base.n_parallel == 1 &&
             params_base.split_mode != LLAMA_SPLIT_MODE_TENSOR &&
             spec_type_target_argmax &&
-            !params_base.vbr_prompt_cache &&
+            params_base.slot_save_path.empty() &&
+            (!params_base.vbr_prompt_cache || batch.size() <= (int32_t) llama_n_ubatch(ctx_tgt)) &&
             !params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_RECYCLE)) {
             server_slot * verify_slot = nullptr;
             for (auto & slot : slots) {
@@ -23203,7 +23242,9 @@ private:
             for (auto & slot : slots) {
                 if (slot.state == SLOT_STATE_GENERATING && is_inside_view(slot.i_batch) &&
                         !(slot.can_speculate() && !slot.spec_draft.empty()) &&
-                        slot.task && slot.task->params.sampling.n_probs == 0 && slot.ctx_tgt == ctx_tgt) {
+                        slot.task && slot.task->params.sampling.n_probs == 0 &&
+                        !slot.backend_sampling_attached &&
+                        slot.ctx_tgt == ctx_tgt) {
                     presample.push_back(&slot);
                 }
             }
@@ -23211,20 +23252,34 @@ private:
                 scoped_timer timer(t_sampl, n_sampl);
                 llama_synchronize(ctx_tgt);
                 const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_tgt)));
-                std::vector<const float *> logits(presample.size());
+                std::vector<server_slot *> eligible;
+                std::vector<const float *> logits;
+                eligible.reserve(presample.size());
+                logits.reserve(presample.size());
                 for (size_t i = 0; i < presample.size(); i++) {
-                    logits[i] = llama_get_logits_ith(ctx_tgt, presample[i]->i_batch - off);
+                    const int32_t idx = presample[i]->i_batch - off;
+                    if (llama_get_sampled_token_ith(ctx_tgt, idx) != LLAMA_TOKEN_NULL ||
+                            llama_get_sampled_logits_ith(ctx_tgt, idx) != nullptr) {
+                        continue;
+                    }
+                    const float * row = llama_get_logits_ith(ctx_tgt, idx);
+                    if (row != nullptr) {
+                        eligible.push_back(presample[i]);
+                        logits.push_back(row);
+                    }
                 }
-                std::vector<std::thread> workers;
-                workers.reserve(presample.size() - 1);
-                for (size_t i = 1; i < presample.size(); i++) {
-                    workers.emplace_back([&, i]() {
-                        presample[i]->presampled = common_sampler_sample_from_logits(presample[i]->smpl.get(), logits[i], n_vocab);
-                    });
-                }
-                presample[0]->presampled = common_sampler_sample_from_logits(presample[0]->smpl.get(), logits[0], n_vocab);
-                for (auto & w : workers) {
-                    w.join();
+                if (eligible.size() > 1) {
+                    std::vector<std::thread> workers;
+                    workers.reserve(eligible.size() - 1);
+                    for (size_t i = 1; i < eligible.size(); i++) {
+                        workers.emplace_back([&, i]() {
+                            eligible[i]->presampled = common_sampler_sample_from_logits(eligible[i]->smpl.get(), logits[i], n_vocab);
+                        });
+                    }
+                    eligible[0]->presampled = common_sampler_sample_from_logits(eligible[0]->smpl.get(), logits[0], n_vocab);
+                    for (auto & w : workers) {
+                        w.join();
+                    }
                 }
             }
         }
@@ -23565,6 +23620,17 @@ private:
                     slot.spec_i_batch, slot.spec_draft);
             }
 
+            // Fixed-block drafters (DSpark / DFlash) may verify a full block when
+            // n_remaining() <= n_draft to avoid end-of-prompt graph reallocations.
+            // Preserve the true target acceptance count for the depth controller,
+            // then truncate ids to the remaining token budget BEFORE updating
+            // prompt tokens, KV/draft rollbacks, and emission.
+            const size_t n_accepted_raw = ids.size() - 1;
+            const int32_t n_rem_budget  = slot.n_remaining();
+            if (n_rem_budget > 0 && (int32_t) ids.size() > n_rem_budget) {
+                ids.resize((size_t) n_rem_budget);
+            }
+
             // Keep the small output-index table until token stop handling has
             // had a chance to retain the exact terminal vocabulary row.
             const std::vector<int32_t> verified_output_rows =
@@ -23626,10 +23692,14 @@ private:
             // Notify the implementation that produced this draft. The fork DFlash
             // route is per-slot; the upstream route shares one multi-seq state.
             // Zero accepted tokens are still a controller outcome.
+            const bool keep_fixed_draft_block =
+                params_base.speculative.type() == COMMON_SPECULATIVE_TYPE_DFLASH ||
+                has_shared_block_diffusion_draft(params_base.speculative);
+            const size_t n_accepted_for_ctrl = keep_fixed_draft_block ? n_accepted_raw : n_accepted;
             if (slot.spec) {
-                common_speculative_accept(slot.spec.get(), ids.size() - 1);
+                common_speculative_accept(slot.spec.get(), n_accepted_for_ctrl);
             } else if (spec) {
-                common_speculative_accept(spec.get(), slot.id, ids.size() - 1);
+                common_speculative_accept(spec.get(), slot.id, n_accepted_for_ctrl);
             }
 
             // add accepted tokens to the prompt
@@ -23755,8 +23825,12 @@ private:
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
+                    // Only authenticate frontier logits when the terminal stop occurs at the
+                    // final token of the retained accepted prefix (an earlier mid-block stop
+                    // leaves KV and prompt ledger at ids.size() - 1, not i).
                     if ((params_base.vbr_prompt_cache ||
                          !params_base.slot_save_path.empty()) &&
+                        i + 1 == ids.size() &&
                         i < verified_output_rows.size()) {
                         (void) ensure_frontier_sequence_epoch(slot.prompt);
                         (void) slot.capture_synchronized_frontier_logits(

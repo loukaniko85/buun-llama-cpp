@@ -3446,6 +3446,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_turbo_wht(params, tensor);
             } break;
+        case GGML_OP_KQ_MASK_POS:
+            {
+                ggml_compute_forward_kq_mask_pos(params, tensor);
+            } break;
         case GGML_OP_HOST_FEED:
             {
                 ggml_compute_forward_host_feed(params, tensor);
@@ -3623,6 +3627,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_GATED_DELTA_NET_TREE:
         case GGML_OP_TURBO_WHT:
+        case GGML_OP_KQ_MASK_POS:
         case GGML_OP_DSV4_HC_PARAMS:
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:
@@ -3705,11 +3710,15 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 n_tasks = n_threads;
             } break;
         case GGML_OP_GET_ROWS:
+            {
+                // Keep small/decode gathers single-threaded to avoid threadpool wakeup overhead;
+                // parallelize large prefill gathers (e.g. offloaded PLE/Engram tables) for DRAM MLP and dequant.
+                const int64_t nr = ggml_nelements(node->src[1]);
+                const int64_t chunks = nr / 256;
+                n_tasks = nr >= 512 ? (chunks < n_threads ? (int) chunks : n_threads) : 1;
+            } break;
         case GGML_OP_SET_ROWS:
             {
-                // FIXME: get_rows can use additional threads, but the cost of launching additional threads
-                // decreases performance with GPU offloading
-                //n_tasks = n_threads;
                 n_tasks = 1;
             } break;
         case GGML_OP_SCALE:
@@ -4386,6 +4395,7 @@ struct ggml_cplan ggml_graph_plan(
                         cur = S_v * sizeof(float) * n_tasks;
                     } break;
                 case GGML_OP_TURBO_WHT:
+        case GGML_OP_KQ_MASK_POS:
                     {
                         cur = 0;  // no extra workspace needed
                     } break;
