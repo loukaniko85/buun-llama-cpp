@@ -1434,6 +1434,9 @@ struct ggml_cuda_graph {
     }
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t instance = nullptr;
+    // Per-graph binding to deferred GDN records touched during capture (pins device metadata
+    // for the executable's lifetime and scopes replay synchronization to only those records).
+    std::shared_ptr<void> gdn_deferred_lease;
     // Large graphs are captured as segments launched back to back: cudaGraphLaunch costs ~1.5 us per
     // kernel node on the host and the GPU starts only when it returns, so the GPU runs head[0] while
     // the host submits the rest. graph/instance hold the last segment.
@@ -1713,16 +1716,22 @@ struct ggml_cuda_q8_activation_storage {
 #endif
 
 struct ggml_cuda_gdn_deferred_conv {
-    const float * prefix          = nullptr;
-    const float * body            = nullptr;
-    const float * conv_weight     = nullptr;
-    float       * conv_state_out  = nullptr;
-    int64_t       body_row_stride = 0;
-    float         norm_eps        = -1.0f;
-    float         norm_post_scale = 1.0f;
-    bool          norm_rms        = false;
-    bool          norm_sum_eps    = false;
+    const float * prefix                = nullptr;
+    const float * body                  = nullptr;
+    const float * conv_weight           = nullptr;
+    float       * conv_state_out        = nullptr;
+    size_t        prefix_nbytes         = 0;
+    size_t        body_nbytes           = 0;
+    size_t        conv_weight_nbytes    = 0;
+    size_t        conv_state_out_nbytes = 0;
+    int64_t       body_row_stride       = 0;
+    float         norm_eps              = -1.0f;
+    float         norm_post_scale       = 1.0f;
+    bool          norm_rms              = false;
+    bool          norm_sum_eps          = false;
 };
+
+struct ggml_cuda_non_nvfp4_layout_lease;
 
 struct ggml_backend_cuda_context {
     // Conv-state fusion is shared by CUDA and HIP; reset for each graph evaluation.
@@ -1773,6 +1782,10 @@ struct ggml_backend_cuda_context {
     // set while the meta backend records a whole tensor-parallel step on this context's stream:
     // graph_compute then launches plainly into that capture (no per-graph CUDA graph, no upload wait)
     bool external_capture = false;
+    // set while the meta backend holds a cross-rank NVFP4 layout lease covering preflight/capture/replay
+    bool external_layout_locked = false;
+    // Active per-eval shared non-NVFP4 layout lease (used to avoid self-deadlock on defensive fallback canonicalization).
+    ggml_cuda_non_nvfp4_layout_lease * active_non_nvfp4_lease = nullptr;
 
     // A split input uploaded on a side stream: the next graph waits on the event right before the
     // input's first consumer, so earlier independent nodes overlap the upload.
@@ -1794,11 +1807,13 @@ struct ggml_backend_cuda_context {
     // the launch reads sequence s's input state from base + rows[s] * D instead of src[5].
     // Filled by ggml_cuda_gdn_state_read_plan at the start of each evaluation, cleared at its end.
     struct gdn_state_read_entry {
-        const ggml_tensor * gdn        = nullptr;
-        const float *       base       = nullptr;
-        const int32_t *     rows       = nullptr;
-        int64_t             row_stride = 0;       // floats (always D for the shapes matched)
-        bool                used       = false;
+        const ggml_tensor * gdn         = nullptr;
+        const float *       base        = nullptr;
+        const int32_t *     rows        = nullptr;
+        size_t              base_nbytes = 0;
+        size_t              rows_nbytes = 0;
+        int64_t             row_stride  = 0;      // floats (always D for the shapes matched)
+        bool                used        = false;
     };
     std::vector<gdn_state_read_entry> gdn_state_reads;
     // cumulative launches that read the state through the cache rows (test visibility)
@@ -2184,6 +2199,69 @@ struct ggml_backend_cuda_context {
         CUDA_CHECK(cudaStreamWaitEvent(consumer_stream, ready_event, capturing ? cudaEventWaitExternal : 0));
     }
 #endif
+
+    // Per-context pending step upload prepared on caller thread and launched in step_launch
+    struct pending_step_upload_t {
+        unsigned     n_blocks     = 0;
+        const char * dev_host     = nullptr;
+        const void * chunks       = nullptr;
+        cudaEvent_t  direct_event = nullptr;
+    } pending_step_upload;
+
+    // Per-context, per-stream 2-slot FP16 activation handoff ring (zero cross-context/cross-stream sharing)
+    static constexpr int HC_MIX_F16_SLOTS = 2;
+    struct hc_mix_f16_slot {
+        void *              dev_buf             = nullptr;
+        int64_t             cap_elems           = 0;
+        const ggml_tensor * src_tensor          = nullptr;
+        const void *        src_data            = nullptr;
+        int64_t             src_elems           = 0;
+        int                 stream_no           = -1;
+        bool                awaiting_self_inval = false;
+    };
+    struct hc_mix_f16_ring_t {
+        hc_mix_f16_slot     slots[HC_MIX_F16_SLOTS] = {};
+        int                 next_slot               = 0;
+        std::vector<void *> retired;
+    } hc_mix_f16_rings[GGML_CUDA_MAX_STREAMS];
+
+    // Per-context TP allreduce fused-HC/DFlash2 handoff (isolated from sibling contexts on same GPU)
+    struct ar1_fused_hc_state_t {
+        const ggml_tensor * hc_post  = nullptr;
+        const ggml_tensor * hc_mix   = nullptr;
+        const void        * xn_16    = nullptr;
+        const float       * rs       = nullptr;
+        bool                is_bf16  = false;
+        const ggml_tensor * df2_conv = nullptr;
+        const ggml_tensor * df2_add  = nullptr;
+        const ggml_tensor * df2_rms  = nullptr;
+        const ggml_tensor * df2_mul  = nullptr;
+    } ar1_fused_hc;
+
+    // Per-context NVFP4 split & split-K/split-U scratch/counters (zero cross-context sharing)
+    struct nvfp4_split_ctx_state_t {
+        void *         fp16_scratch[GGML_CUDA_MAX_STREAMS]   = {};
+        void *         x_fp16_scratch[GGML_CUDA_MAX_STREAMS] = {};
+        float *        shgate_scratch[GGML_CUDA_MAX_STREAMS] = {};
+        unsigned int * down_done_buf[GGML_CUDA_MAX_STREAMS]  = {};
+        unsigned int * hc_done_buf[GGML_CUDA_MAX_STREAMS]    = {};
+        struct shgate_entry {
+            const void * w_data   = nullptr;
+            const void * x_data   = nullptr;
+            int64_t      K        = 0;
+            int64_t      n_tokens = 0;
+            int64_t      s_x      = 0;
+            bool         w_bf16   = false;
+            float *      buf      = nullptr;
+        } shgate_cache[GGML_CUDA_MAX_STREAMS];
+        struct xf16_entry {
+            const void * x_data   = nullptr;
+            int64_t      K        = 0;
+            int64_t      n_tokens = 0;
+            int64_t      s_x      = 0;
+            void *       buf      = nullptr;
+        } xf16_cache[GGML_CUDA_MAX_STREAMS];
+    } nvfp4_ctx;
 };
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

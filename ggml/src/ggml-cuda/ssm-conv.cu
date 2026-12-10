@@ -341,11 +341,137 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
     }
 }
 
+// Specialized register/SMEM-backed depthwise conv_state_concat for Qwen3.5/Qwen4 GDN (n_prefix==3, n_t<=8):
+// 64 threads/CTA (4x more CTAs on 82-SM Ampere), bank-conflict-free s_win[11][64] (zero local-memory spill
+// from runtime-indexed window[32]), and vectorized float4 conv weight load.
+static __global__ __launch_bounds__(64, 8) void conv_state_concat_k4_t8(
+        const float * prefix,
+        const int32_t * prefix_rows,
+        const float * body_ptr,
+        const ggml_cuda_conv_state_slots slots,
+        int64_t channels,
+        int n_t,
+        int64_t prefix_seq_stride,
+        int64_t body_seq_stride,
+        int64_t body_row_stride,
+        const float * __restrict__ weight,
+        int64_t weight_stride,
+        float * silu,
+        int64_t silu_seq_stride) {
+    const int     tid     = threadIdx.x;
+    const int64_t channel = int64_t(blockIdx.x) * 64 + tid;
+    const int64_t seq     = blockIdx.y;
+
+    __shared__ float s_win[11][64];
+
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+    if (channel >= channels) {
+        return;
+    }
+
+    const int64_t p_seq      = prefix_rows ? (int64_t) prefix_rows[seq] : seq;
+    const float * prefix_row = prefix + p_seq * prefix_seq_stride + channel * 3;
+    const float * body_col   = body_ptr + seq * body_seq_stride + channel;
+
+    const float w0 = prefix_row[0];
+    const float w1 = prefix_row[1];
+    const float w2 = prefix_row[2];
+
+    float4 wv;
+    const float * wp = weight + channel * weight_stride;
+    if (weight_stride == 4 && (((uintptr_t) weight & 15) == 0)) {
+        wv = *reinterpret_cast<const float4 *>(wp);
+    } else {
+        wv = make_float4(wp[0], wp[1], wp[2], wp[3]);
+    }
+
+    float * out = silu + seq * silu_seq_stride + channel;
+    if (n_t == 1 && slots.n_slots == 1 && slots.slots[0].tail_offset == 1) {
+        const float cur = body_col[0];
+        float sum = 0.0f;
+        sum += w0 * wv.x;
+        sum += w1 * wv.y;
+        sum += w2 * wv.z;
+        sum += cur * wv.w;
+        sum += 0.0f;
+        out[0] = ggml_cuda_op_silu_single(sum);
+        float * state_row = slots.slots[0].data + seq * slots.slots[0].seq_stride + channel * 3;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+        __stcs(&state_row[0], w1);
+        __stcs(&state_row[1], w2);
+        __stcs(&state_row[2], cur);
+#else
+        state_row[0] = w1;
+        state_row[1] = w2;
+        state_row[2] = cur;
+#endif
+        return;
+    }
+
+    s_win[0][tid] = w0;
+    s_win[1][tid] = w1;
+    s_win[2][tid] = w2;
+
+    float p0 = w0, p1 = w1, p2 = w2;
+    if (n_t == 8) {
+        float xv[8];
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            xv[t] = body_col[t * body_row_stride];
+        }
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const float cur = xv[t];
+            s_win[3 + t][tid] = cur;
+            float sum = 0.0f;
+            sum += p0 * wv.x;
+            sum += p1 * wv.y;
+            sum += p2 * wv.z;
+            sum += cur * wv.w;
+            sum += 0.0f;
+            out[t * channels] = ggml_cuda_op_silu_single(sum);
+            p0 = p1; p1 = p2; p2 = cur;
+        }
+    } else {
+        for (int t = 0; t < n_t; ++t) {
+            const float cur = body_col[t * body_row_stride];
+            s_win[3 + t][tid] = cur;
+            float sum = 0.0f;
+            sum += p0 * wv.x;
+            sum += p1 * wv.y;
+            sum += p2 * wv.z;
+            sum += cur * wv.w;
+            sum += 0.0f;
+            out[t * channels] = ggml_cuda_op_silu_single(sum);
+            p0 = p1; p1 = p2; p2 = cur;
+        }
+    }
+
+    for (int s = 0; s < slots.n_slots; ++s) {
+        float * state_row = slots.slots[s].data + seq * slots.slots[s].seq_stride + channel * 3;
+        const int off = slots.slots[s].tail_offset;
+        const float v0 = s_win[off + 0][tid];
+        const float v1 = s_win[off + 1][tid];
+        const float v2 = s_win[off + 2][tid];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+        __stcs(&state_row[0], v0);
+        __stcs(&state_row[1], v1);
+        __stcs(&state_row[2], v2);
+#else
+        state_row[0] = v0;
+        state_row[1] = v1;
+        state_row[2] = v2;
+#endif
+    }
+}
+
 // Decode-width recurrent conv state update: one pass reads the saved prefix
 // and the token-major projection, writes their concatenation for SSM_CONV and
 // the new saved prefix (the last columns) into the state slot.
 static __global__ void conv_state_concat(
         const float * prefix,
+        const int32_t * prefix_rows,
         const float * body_ptr,
         float * dst_ptr,
         const ggml_cuda_conv_state_slots slots,
@@ -371,7 +497,8 @@ static __global__ void conv_state_concat(
     if (channel >= channels) {
         return;
     }
-    const float * prefix_row = prefix + seq * prefix_seq_stride + channel * n_prefix;
+    const int64_t p_seq      = prefix_rows ? (int64_t) prefix_rows[seq] : seq;
+    const float * prefix_row = prefix + p_seq * prefix_seq_stride + channel * n_prefix;
     const float * body_col   = body   + seq * body_seq_stride   + channel;
 
     // The saved prefix may be read from the very slot it is written back to,
@@ -432,15 +559,14 @@ static __global__ void conv_state_concat_tiled(
         const float * __restrict__ prefix,
         const float * __restrict__ body,
         float * __restrict__ dst,
-        float * __restrict__ state,
+        ggml_cuda_conv_state_slots slots,
         int64_t channels,
         int n_prefix,
         int n_t,
         int64_t prefix_seq_stride,
         int64_t body_seq_stride,
         int64_t body_row_stride,
-        int64_t dst_seq_stride,
-        int64_t state_seq_stride) {
+        int64_t dst_seq_stride) {
     __shared__ float tile[32][33];
     const int seq = blockIdx.z;
     const int c0  = blockIdx.x * 32;
@@ -450,7 +576,6 @@ static __global__ void conv_state_concat_tiled(
     prefix += seq * prefix_seq_stride;
     body   += seq * body_seq_stride;
     dst    += seq * dst_seq_stride;
-    state  += seq * state_seq_stride;
     const int64_t row = n_prefix + n_t;
 
     for (int j = ty; j < 32; j += blockDim.y) {
@@ -472,23 +597,30 @@ static __global__ void conv_state_concat_tiled(
         for (int j = ty; j < 32; j += blockDim.y) {
             const int c = c0 + j;
             if (c < channels && tx < n_prefix) {
-                // Read the old prefix before the new one is written: the two
-                // may share the slot, and each thread owns one (c, tx) element.
+                // Read the old prefix before any state slot is written: one slot
+                // may alias prefix in place, and each thread owns one (c, tx) element.
                 const float old = prefix[c * n_prefix + tx];
                 dst[c * row + tx] = old;
-                const int col = n_t + tx;
-                state[c * n_prefix + tx] = col < n_prefix ? old : body[int64_t(col - n_prefix) * body_row_stride + c];
+                for (int s = 0; s < slots.n_slots; ++s) {
+                    const int col = slots.slots[s].tail_offset + tx;
+                    const float val = col < n_prefix
+                        ? old
+                        : body[int64_t(col - n_prefix) * body_row_stride + c];
+                    slots.slots[s].data[seq * slots.slots[s].seq_stride + c * n_prefix + tx] = val;
+                }
             }
         }
     }
 }
 
-// Save the 3-token pre-tile halos and final 3-token state tail into a disjoint
-// scratch buffer (`node->data`, unused by prefill DConv4) so conv_state_silu_prefill
-// can execute safely in-place when silu->data == body->data.
+// Save the 3-token pre-tile halos and final 3-token state tail (plus any extra
+// rollback slot tails) into a disjoint scratch buffer (`node->data`, unused by
+// prefill DConv4) so conv_state_silu_prefill can execute safely in-place when
+// silu->data == body->data.
 static __global__ void conv_state_save_halos(
         const float * __restrict__ body,
         float * __restrict__ halo,
+        ggml_cuda_conv_state_slots slots,
         int64_t channels, int n_t, int n_tiles,
         int64_t body_seq_stride, int64_t body_row_stride, int64_t halo_seq_stride) {
     const int seq = blockIdx.z;
@@ -501,22 +633,31 @@ static __global__ void conv_state_save_halos(
     const int t = (tile_idx < n_tiles - 1) ? ((tile_idx + 1) * 32 - 3 + h) : (n_t - 3 + h);
     halo[seq * halo_seq_stride + int64_t(tile_idx * 3 + h) * channels + channel] =
         body[seq * body_seq_stride + int64_t(t) * body_row_stride + channel];
+    if (tile_idx == 0 && slots.n_slots > 1) {
+        for (int s = 0; s < slots.n_slots; ++s) {
+            const int pos = slots.slots[s].tail_offset + h;
+            if (pos >= 3) {
+                halo[seq * halo_seq_stride + int64_t((n_tiles + s) * 3 + h) * channels + channel] =
+                    body[seq * body_seq_stride + int64_t(pos - 3) * body_row_stride + channel];
+            }
+        }
+    }
 }
 
 // Prefill DConv4: read the token-major projection directly, retaining the
 // three-token halo in shared memory. The matcher proves the concatenation
 // has no remaining observer, so only SiLU output and saved state are written.
 // All prefix reads finish before state writes, including an in-place prefix.
-// When use_halo is true, out may alias body identically: pre-tile halos and the
-// final 3-token state tail are read from `halo` so each block only reads and
+// When use_halo is true, out may alias body identically: pre-tile halos and
+// saved state tails are read from `halo` so each block only reads and
 // overwrites its own disjoint [t0, t0 + 32) slice of body/out.
 template <bool use_halo>
 static __global__ void conv_state_silu_prefill(
         const float * prefix, const float * body, const float * weight,
         const float * halo,
-        float * state, float * out, int64_t channels, int n_t, int n_tiles,
+        ggml_cuda_conv_state_slots slots, float * out, int64_t channels, int n_t, int n_tiles,
         int64_t prefix_seq_stride, int64_t body_seq_stride, int64_t body_row_stride,
-        int64_t halo_seq_stride, int64_t state_seq_stride, int64_t out_seq_stride) {
+        int64_t halo_seq_stride, int64_t out_seq_stride) {
     __shared__ float tile[35][32];
     const int seq = blockIdx.z;
     const int64_t channel = int64_t(blockIdx.x) * 32 + threadIdx.x;
@@ -528,7 +669,6 @@ static __global__ void conv_state_silu_prefill(
     if constexpr (use_halo) {
         halo += seq * halo_seq_stride;
     }
-    state += seq * state_seq_stride;
     out += seq * out_seq_stride;
 
     for (int j = ty; j < 35; j += 8) {
@@ -552,9 +692,29 @@ static __global__ void conv_state_silu_prefill(
     }
     if (t0 == 0 && ty < 3) {
         if constexpr (use_halo) {
-            state[channel * 3 + ty] = halo[int64_t((n_tiles - 1) * 3 + ty) * channels + channel];
+            if (slots.n_slots == 1) {
+                const int pos = slots.slots[0].tail_offset + ty;
+                const float val = pos < 3
+                    ? tile[pos][tx]
+                    : halo[int64_t((n_tiles - 1) * 3 + ty) * channels + channel];
+                slots.slots[0].data[seq * slots.slots[0].seq_stride + channel * 3 + ty] = val;
+            } else {
+                for (int s = 0; s < slots.n_slots; ++s) {
+                    const int pos = slots.slots[s].tail_offset + ty;
+                    const float val = pos < 3
+                        ? tile[pos][tx]
+                        : halo[int64_t((n_tiles + s) * 3 + ty) * channels + channel];
+                    slots.slots[s].data[seq * slots.slots[s].seq_stride + channel * 3 + ty] = val;
+                }
+            }
         } else {
-            state[channel * 3 + ty] = body[int64_t(n_t - 3 + ty) * body_row_stride + channel];
+            for (int s = 0; s < slots.n_slots; ++s) {
+                const int pos = slots.slots[s].tail_offset + ty;
+                const float val = pos < 3
+                    ? tile[pos][tx]
+                    : body[int64_t(pos - 3) * body_row_stride + channel];
+                slots.slots[s].data[seq * slots.slots[s].seq_stride + channel * 3 + ty] = val;
+            }
         }
     }
     float w[4];
@@ -582,59 +742,77 @@ void ggml_cuda_op_conv_state_concat(
         const ggml_tensor * conv_weight,
         ggml_tensor * silu,
         const ggml_cuda_conv_state_slots * extra_slots,
-        bool elide_dst) {
+        bool elide_dst,
+        const float * prefix_base,
+        const int32_t * prefix_rows,
+        int64_t prefix_row_stride) {
     const int64_t n_prefix = prefix->ne[0];
     const int64_t channels = prefix->ne[1];
     const int64_t n_s      = prefix->ne[2];
     const int64_t n_t      = body->ne[0];
+    const float * p_ptr    = prefix_rows ? prefix_base : static_cast<const float *>(prefix->data);
+    const int64_t p_stride = prefix_rows ? prefix_row_stride : int64_t(prefix->nb[2] / sizeof(float));
     GGML_ASSERT(n_prefix <= 16);
     GGML_ASSERT(silu == nullptr || (conv_weight != nullptr && conv_weight->ne[0] == n_prefix + 1));
+    ggml_cuda_conv_state_slots slots{};
+    if (extra_slots != nullptr && extra_slots->n_slots > 0) {
+        slots = *extra_slots;
+    } else {
+        slots.n_slots = 1;
+        slots.slots[0] = { static_cast<float *>(state->data), int64_t(state->nb[1] / sizeof(float)), int(n_t) };
+    }
     if (silu != nullptr && n_t > 16) {
-        GGML_ASSERT(extra_slots == nullptr || extra_slots->n_slots <= 1);
+        GGML_ASSERT(prefix_rows == nullptr);
+        GGML_ASSERT(slots.n_slots >= 1 && slots.n_slots <= GGML_CUDA_CONV_STATE_MAX_SLOTS);
         GGML_ASSERT(n_prefix == 3 && n_t > 32 && ggml_is_contiguous(conv_weight));
         const int n_tiles = int((n_t + 31) / 32);
         const dim3 blocks((channels + 31) / 32, n_tiles, n_s);
         if (silu->data == body->data) {
-            GGML_ASSERT(int64_t(n_tiles) * 3 <= n_prefix + n_t);
-            const int64_t halo_seq_stride = int64_t(n_tiles) * 3 * channels;
+            const int64_t halo_rows = int64_t(n_tiles + (slots.n_slots > 1 ? slots.n_slots : 0)) * 3;
+            GGML_ASSERT(halo_rows <= n_prefix + n_t);
+            const int64_t halo_seq_stride = halo_rows * channels;
             float * halo_buf = static_cast<float *>(dst->data);
             conv_state_save_halos<<<blocks, dim3(32, 3), 0, ctx.stream()>>>(
-                static_cast<const float *>(body->data), halo_buf,
+                static_cast<const float *>(body->data), halo_buf, slots,
                 channels, int(n_t), n_tiles,
                 body->nb[2] / sizeof(float), body->nb[0] / sizeof(float), halo_seq_stride);
             conv_state_silu_prefill<true><<<blocks, dim3(32, 8), 0, ctx.stream()>>>(
                 static_cast<const float *>(prefix->data), static_cast<const float *>(body->data),
                 static_cast<const float *>(conv_weight->data), halo_buf,
-                static_cast<float *>(state->data), static_cast<float *>(silu->data),
+                slots, static_cast<float *>(silu->data),
                 channels, int(n_t), n_tiles,
                 prefix->nb[2] / sizeof(float), body->nb[2] / sizeof(float), body->nb[0] / sizeof(float),
-                halo_seq_stride, state->nb[1] / sizeof(float), silu->nb[2] / sizeof(float));
+                halo_seq_stride, silu->nb[2] / sizeof(float));
         } else {
             conv_state_silu_prefill<false><<<blocks, dim3(32, 8), 0, ctx.stream()>>>(
                 static_cast<const float *>(prefix->data), static_cast<const float *>(body->data),
                 static_cast<const float *>(conv_weight->data), nullptr,
-                static_cast<float *>(state->data), static_cast<float *>(silu->data),
+                slots, static_cast<float *>(silu->data),
                 channels, int(n_t), n_tiles,
                 prefix->nb[2] / sizeof(float), body->nb[2] / sizeof(float), body->nb[0] / sizeof(float),
-                0, state->nb[1] / sizeof(float), silu->nb[2] / sizeof(float));
+                0, silu->nb[2] / sizeof(float));
         }
         return;
     }
     if (n_t <= 16) {
-        ggml_cuda_conv_state_slots slots{};
-        if (extra_slots != nullptr && extra_slots->n_slots > 0) {
-            slots = *extra_slots;
-        } else {
-            slots.n_slots = 1;
-            slots.slots[0] = { static_cast<float *>(state->data), int64_t(state->nb[1] / sizeof(float)), int(n_t) };
+        if (elide_dst && silu != nullptr && n_prefix == 3 && n_t <= 8) {
+            const dim3 blocks((channels + 63) / 64, n_s);
+            const ggml_cuda_kernel_launch_params params(blocks, dim3(64), 0, ctx.stream());
+            ggml_cuda_kernel_launch(conv_state_concat_k4_t8, params,
+                p_ptr, prefix_rows, static_cast<const float *>(body->data), slots,
+                channels, int(n_t), p_stride,
+                body->nb[2] / sizeof(float), body->nb[0] / sizeof(float),
+                static_cast<const float *>(conv_weight->data), conv_weight->nb[1] / sizeof(float),
+                static_cast<float *>(silu->data), silu->nb[2] / sizeof(float));
+            return;
         }
         const dim3 blocks((channels + 255) / 256, n_s);
         const ggml_cuda_kernel_launch_params params(blocks, dim3(256), 0, ctx.stream());
         ggml_cuda_kernel_launch(conv_state_concat, params,
-            static_cast<const float *>(prefix->data), static_cast<const float *>(body->data),
+            p_ptr, prefix_rows, static_cast<const float *>(body->data),
             elide_dst ? nullptr : static_cast<float *>(dst->data), slots,
             channels, int(n_prefix), int(n_t),
-            prefix->nb[2] / sizeof(float), body->nb[2] / sizeof(float), body->nb[0] / sizeof(float),
+            p_stride, body->nb[2] / sizeof(float), body->nb[0] / sizeof(float),
             dst->nb[2] / sizeof(float),
             silu != nullptr ? static_cast<const float *>(conv_weight->data) : nullptr,
             silu != nullptr ? conv_weight->nb[1] / sizeof(float) : 0,
@@ -645,8 +823,8 @@ void ggml_cuda_op_conv_state_concat(
     const dim3 blocks((channels + 31) / 32, (n_t + 31) / 32, n_s);
     conv_state_concat_tiled<<<blocks, dim3(32, 8), 0, ctx.stream()>>>(
         static_cast<const float *>(prefix->data), static_cast<const float *>(body->data),
-        static_cast<float *>(dst->data), static_cast<float *>(state->data),
+        static_cast<float *>(dst->data), slots,
         channels, int(n_prefix), int(n_t),
         prefix->nb[2] / sizeof(float), body->nb[2] / sizeof(float), body->nb[0] / sizeof(float),
-        dst->nb[2] / sizeof(float), state->nb[1] / sizeof(float));
+        dst->nb[2] / sizeof(float));
 }
