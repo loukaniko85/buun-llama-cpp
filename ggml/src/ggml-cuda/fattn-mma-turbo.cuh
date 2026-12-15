@@ -108,19 +108,9 @@ void ggml_cuda_flash_attn_ext_mma_turbo_case(ggml_backend_cuda_context & ctx, gg
     // Set TCQ constants in THIS compilation unit's __constant__ memory before kernel launch.
     // Each template instance .cu file has its own static __constant__ copies.
     turbo_vanilla_cb_load_fattn();  // TURBO_CB_T2/3/4/8 override, self-guarded per device
-    if constexpr (type_K == GGML_TYPE_TURBO3_TCQ || type_V == GGML_TYPE_TURBO3_TCQ) {
-        static bool cb3_loaded = false;
-        if (!cb3_loaded) {
-            cb3_loaded = true;
-            turbo_tcq_load_kv_decode();
-        }
-    }
-    if constexpr (type_K == GGML_TYPE_TURBO2_TCQ || type_V == GGML_TYPE_TURBO2_TCQ) {
-        static bool cb2_loaded = false;
-        if (!cb2_loaded) {
-            cb2_loaded = true;
-            turbo2_tcq_load_kv_decode();
-        }
+    if constexpr (type_K == GGML_TYPE_TURBO3_TCQ || type_V == GGML_TYPE_TURBO3_TCQ ||
+                  type_K == GGML_TYPE_TURBO2_TCQ || type_V == GGML_TYPE_TURBO2_TCQ) {
+        tcq_rank_load();
     }
     if constexpr (type_K == GGML_TYPE_TURBO1_TCQ || type_V == GGML_TYPE_TURBO1_TCQ) {
         static bool cb1_loaded = false;
@@ -191,9 +181,28 @@ void ggml_cuda_flash_attn_ext_mma_turbo_case(ggml_backend_cuda_context & ctx, gg
         }
     }
 
+    fattn_kernel_t schedule_kernel = nullptr;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (DKQ == 256 && DV == 256 && ncols1 == 1 && ncols2 == 8 &&
+                  type_K == type_V && (type_K == GGML_TYPE_TURBO2_TCQ || type_K == GGML_TYPE_TURBO3_TCQ)) {
+        // At depth, reuse both rank tables across the tile. The 32 KiB
+        // staging cost reduces occupancy, so keep the original kernel's
+        // stream-K partition to preserve the attention reduction order.
+        if (cc == 860 && logit_softcap == 0.0f && dst->src[1]->ne[1] >= 8192 &&
+                nbytes_shared_total + 2 * 4096 * sizeof(float) <= ggml_cuda_info().devices[id].smpbo) {
+            schedule_kernel = fattn_kernel;
+            fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, false, false, type_K, type_V, false, false, true>;
+            static bool raised[GGML_CUDA_MAX_DEVICES] = {};
+            if (!raised[id]) {
+                ggml_cuda_set_max_dynamic_smem(fattn_kernel, nbytes_shared_total);
+                raised[id] = true;
+            }
+        }
+    }
+#endif
     // need_f16_K=false, need_f16_V=false: raw turbo data passes through to kernel.
     launch_fattn<DV, ncols1, ncols2>
-        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, false, false, true, false, warp_size_host);
+        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, false, false, true, false, warp_size_host, nullptr, schedule_kernel);
 }
 
 

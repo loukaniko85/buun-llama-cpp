@@ -435,8 +435,7 @@ extern "C" {
         GGML_TYPE_TURBO3_0 = 43, // TurboQuant 3-bit KV cache: 2-bit PolarQuant + 1-bit QJL
         GGML_TYPE_TURBO4_0 = 44, // TurboQuant 4-bit KV cache: 3-bit PolarQuant + 1-bit QJL
         GGML_TYPE_TURBO2_0 = 45, // TurboQuant 2-bit KV cache: 2-bit PolarQuant, no QJL
-        GGML_TYPE_TURBO3_TCQ = 46, // TurboQuant 3-bit KV cache: TCQ (Trellis-Coded Quantization)
-        GGML_TYPE_TURBO2_TCQ = 47, // TurboQuant 2-bit KV cache: TCQ (k=2, L=8, 256 states)
+        // 46/47 reserved: legacy L9/L8 TCQ packets are not L12-compatible.
         GGML_TYPE_TURBO8_0 = 48, // TurboQuant 8-bit KV cache: FWHT + uniform 256-level grid + per-block absmax, no QJL
         GGML_TYPE_TURBO1   = 49, // RESERVED (codec removed 2026-07-05; slot kept for gguf type-id stability)
         GGML_TYPE_TURBO1_NSN = 50, // RESERVED (codec removed 2026-07-05)
@@ -494,34 +493,157 @@ extern "C" {
         GGML_TYPE_EXL3N_8 = 90,
         GGML_TYPE_PTQ1_0 = 91, // Prism ternary group-128; GGUF wire id 143
         GGML_TYPE_F8_E8M0 = 92, // OCP MX E8M0 power-of-two scale (2^(x-127)), one byte per element
-        GGML_TYPE_COUNT   = 93,
+        GGML_TYPE_TURBO3_TCQ = 93, // rank L12, 3-bit KV
+        GGML_TYPE_TURBO2_TCQ = 94, // rank L12, 2-bit KV
+        // mul1 half-integer EXL3 rates (MASK=0xAAAA): 2.5 bpw (80 B/tile), 3.5 bpw (112 B/tile)
+        GGML_TYPE_EXL3_2_5 = 95,
+        GGML_TYPE_EXL3_3_5 = 96,
+        // mixed-K mul1 EXL3 expert stack: 1D byte buffer starting with 128-byte-aligned
+        // ggml_exl3_mix_header + entries[n_expert] followed by tightly packed expert tiles
+        GGML_TYPE_EXL3_MIX = 97,
+        // exllamav3 n-gram embedding rows for 128-wide heads (Qwen4-35B PLE)
+        GGML_TYPE_EXL3N128_2 = 98,
+        GGML_TYPE_EXL3N128_3 = 99,
+        GGML_TYPE_EXL3N128_4 = 100,
+        GGML_TYPE_EXL3N128_5 = 101,
+        GGML_TYPE_EXL3N128_6 = 102,
+        GGML_TYPE_EXL3N128_7 = 103,
+        GGML_TYPE_EXL3N128_8 = 104,
+        // FITQ 1.0 self-describing packed/plain8 2D or 3D MoE byte blob
+        GGML_TYPE_FITQ       = 105,
+        // FITQ 1.0 row-scaled unsigned INT8 lookup table (128-wide blocks: fp16 scale + 128 x u8)
+        GGML_TYPE_FITQ_INT8ROW = 106,
+        GGML_TYPE_COUNT      = 107,
     };
+
+    #define GGML_FITQ_BLOB_MAGIC 0x51544946u // "FITQ"
+
+    enum ggml_fitq_code {
+        GGML_FITQ_CODE_T2     = 0,
+        GGML_FITQ_CODE_T2P5   = 1,
+        GGML_FITQ_CODE_T3     = 2,
+        GGML_FITQ_CODE_T3P5   = 3,
+        GGML_FITQ_CODE_T4     = 4,
+        GGML_FITQ_CODE_T5     = 5,
+        GGML_FITQ_CODE_T6     = 6,
+        GGML_FITQ_CODE_PLAIN8 = 7,
+    };
+
+    struct ggml_fitq_blob_header {
+        uint32_t magic;          // GGML_FITQ_BLOB_MAGIC
+        uint32_t version;        // 1
+        uint32_t k;              // input dimension (ne[0])
+        uint32_t n;              // output dimension (ne[1])
+        uint32_t n_slices;       // 1 for 2D dense, n_expert for 3D MoE
+        uint16_t perm_in_n_kh;   // >0: V_COLUMNS inverse head permutation on x before rot_in
+        uint16_t perm_in_ratio;
+        uint32_t flags;
+        uint32_t reserved[9];
+    }; // 64 bytes
+
+    struct ggml_fitq_slice_desc {
+        uint8_t  code;           // enum ggml_fitq_code
+        uint8_t  has_sign_in;    // 0 or 1
+        uint8_t  has_out_signs;  // 0 or 1
+        uint8_t  pad0;
+        uint32_t rot_in;         // power of 2 (1 = none)
+        uint32_t rot_out;        // power of 2 (1 = none, 128 standard)
+        float    unit;           // 1.0f for plain8
+        float    centre;         // code centre (128.0f for plain8)
+        uint32_t pad1;
+        uint64_t off_streams;    // 64B-aligned byte offset from blob start
+        uint64_t off_s_row;      // 64B-aligned byte offset to uint16_t[n] (fp16)
+        uint64_t off_sign_in;    // 64B-aligned byte offset to uint32_t[ceil(k/32)]
+        uint64_t off_out_signs;  // 64B-aligned byte offset to uint32_t[ceil(n/32)]
+        uint64_t reserved;
+    }; // 64 bytes
+
+    static inline bool ggml_type_is_fitq(enum ggml_type type) {
+        return type == GGML_TYPE_FITQ;
+    }
+    static inline bool ggml_type_is_fitq_int8row(enum ggml_type type) {
+        return type == GGML_TYPE_FITQ_INT8ROW;
+    }
+    static inline uint32_t ggml_fitq_code_words(uint8_t code) {
+        static const uint32_t w[8] = { 16, 20, 24, 28, 32, 40, 48, 64 };
+        return code < 8 ? w[code] : 0;
+    }
+    static inline float ggml_fitq_code_centre(uint8_t code) {
+        static const float c[8] = {
+            32347.0f / 256.0f, // t2
+            32347.0f / 256.0f, // t2p5
+            32347.0f / 256.0f, // t3
+            5376.0f  / 256.0f, // t3p5
+            7296.0f  / 256.0f, // t4
+            29312.0f / 256.0f, // t5
+            28800.0f / 256.0f, // t6
+            128.0f,            // plain8
+        };
+        return code < 8 ? c[code] : 128.0f;
+    }
+
+    #define GGML_EXL3_MIX_MAGIC 0x334C5845u // "EXL3"
+    struct ggml_exl3_mix_header {
+        uint32_t magic;
+        uint32_t n_expert;
+        uint32_t k;
+        uint32_t n;
+        // followed immediately by uint64_t entries[n_expert]:
+        //   entry = (byte_offset << 8) | half_bits
+        // where byte_offset is 128-byte aligned from buffer start and half_bits = 2*K.
+    };
+    static inline size_t ggml_exl3_mix_header_bytes(uint32_t n_expert) {
+        const size_t raw = sizeof(struct ggml_exl3_mix_header) + (size_t) n_expert * sizeof(uint64_t);
+        return (raw + 127u) & ~(size_t) 127u;
+    }
 
     // EXL3 helpers: the type encodes the bit width and the codebook.
     // GGML_TYPE_EXL3_* = mul1 (codebook 2), EXL3M_* = mcg (1), EXL3T_* = 3inst (0)
+    static inline bool ggml_type_is_exl3_mixed(enum ggml_type type) {
+        return type == GGML_TYPE_EXL3_MIX;
+    }
     static inline bool ggml_type_is_exl3(enum ggml_type type) {
-        return type >= GGML_TYPE_EXL3_1 && type <= GGML_TYPE_EXL3T_8;
+        return (type >= GGML_TYPE_EXL3_1 && type <= GGML_TYPE_EXL3T_8) ||
+               type == GGML_TYPE_EXL3_2_5 || type == GGML_TYPE_EXL3_3_5 ||
+               type == GGML_TYPE_EXL3_MIX;
+    }
+    static inline int ggml_exl3_half_bits(enum ggml_type type) {
+        if (type == GGML_TYPE_EXL3_2_5) return 5;
+        if (type == GGML_TYPE_EXL3_3_5) return 7;
+        return (((int) type - (int) GGML_TYPE_EXL3_1) % 8 + 1) * 2;
     }
     // Q2_0 and Q2_0_G128 (PQ2) share packed ternary codes and differ only in group size
     static inline bool ggml_type_is_q2_0(enum ggml_type type) {
         return type == GGML_TYPE_Q2_0 || type == GGML_TYPE_Q2_0_G128;
     }
     static inline int ggml_exl3_bits(enum ggml_type type) {
-        return ((int) type - (int) GGML_TYPE_EXL3_1) % 8 + 1;
+        return ggml_exl3_half_bits(type) / 2;
     }
     static inline int ggml_exl3_codebook(enum ggml_type type) {
+        if (type == GGML_TYPE_EXL3_2_5 || type == GGML_TYPE_EXL3_3_5 || type == GGML_TYPE_EXL3_MIX) {
+            return 2;
+        }
         const int family = ((int) type - (int) GGML_TYPE_EXL3_1) / 8;
         return family == 0 ? 2 : family == 1 ? 1 : 0;
     }
     static inline bool ggml_type_is_exl3_ngram(enum ggml_type type) {
-        return type >= GGML_TYPE_EXL3N_2 && type <= GGML_TYPE_EXL3N_8;
+        return (type >= GGML_TYPE_EXL3N_2 && type <= GGML_TYPE_EXL3N_8) ||
+               (type >= GGML_TYPE_EXL3N128_2 && type <= GGML_TYPE_EXL3N128_8);
     }
     static inline int ggml_exl3_ngram_bits(enum ggml_type type) {
+        if (type >= GGML_TYPE_EXL3N128_2 && type <= GGML_TYPE_EXL3N128_8) {
+            return (int) type - (int) GGML_TYPE_EXL3N128_2 + 2;
+        }
         return (int) type - (int) GGML_TYPE_EXL3N_2 + 2;
     }
     static inline enum ggml_type ggml_exl3_type(int bits, int codebook) {
         const int family = codebook == 2 ? 0 : codebook == 1 ? 1 : 2;
         return (enum ggml_type) ((int) GGML_TYPE_EXL3_1 + family * 8 + bits - 1);
+    }
+    static inline enum ggml_type ggml_exl3_type_half_bits(int half_bits, int codebook) {
+        if (half_bits == 5) return GGML_TYPE_EXL3_2_5;
+        if (half_bits == 7) return GGML_TYPE_EXL3_3_5;
+        return ggml_exl3_type(half_bits / 2, codebook);
     }
 
     // Serialized auxiliary for GGML_TYPE_BNB_{NF4,FP4}. Offsets are from the

@@ -105,13 +105,13 @@ for supported quantization types and limitations. Support depends on the model a
 
 Standard KV cache quantization treats each value independently. TCQ constrains the quantization
 indices to follow a 512-state trellis, giving a much larger effective codebook at the same bit rate
-(with FWHT rotation and context-adaptive norm scaling on top). At the 3-bit setting, the trellis cuts
-median KL-divergence by **~40% versus scalar quantization** while using slightly *fewer* bits
-(3.25 vs 3.50 bpv), and lands perplexity on par with an f16 KV cache.
+(with FWHT rotation and context-adaptive norm scaling on top). In the benchmark below, the previous
+3-bit codebook reduced median KL-divergence by **~40% versus scalar quantization** while using
+slightly *fewer* bits (3.25 vs 3.50 bpv).
 
 **Paper**: [Closing the Gap: Trellis-Coded Quantization for KV Cache at 2-3 Bits](https://huggingface.co/datasets/spiritbuun/turboquant-tcq-kv-cache)
 
-### Quality (Qwen3.6-27B Q6_K, 16K, RTX 3090)
+### Quality (pre-L12 codebooks, Qwen3.6-27B Q6_K, 16K, RTX 3090)
 
 `turbo3` is scalar 3-bit, `turbo3_tcq` the trellis-coded version at fewer bits — the gap is exactly what
 the trellis buys. `pp` = prefill t/s on a 16K prompt, `tg` = decode t/s at 16K depth.
@@ -121,7 +121,7 @@ the trellis buys. `pp` = prefill t/s on a 16K prompt, `tg` = decode t/s at 16K d
 | turbo3 (scalar) | 3.5 | 5.730 | 0.00279 | 1015 | 28.1 |
 | turbo3_tcq | 3.25 | 5.668 | 0.00163 | 818 | 26.6 |
 
-The trellis cuts median KLD ~40% (and edges PPL below f16) at fewer bits. Its cost lands in **prefill** —
+In this run, the trellis cut median KLD by ~40% at fewer bits. Its cost lands in **prefill** —
 the Viterbi re-encode drops prompt processing to ~818 t/s vs ~1015 for scalar turbo3; decode is barely
 affected on a dedicated GPU.
 
@@ -139,19 +139,6 @@ weaker-compute hardware (e.g. the Strix Halo iGPU) the cost is exposed and the T
 3. **O(1) sliding-window decode** -- each value decodes via a bit window lookup, no trellis traversal at inference
 4. **Context-adaptive alpha** -- logarithmic norm scaling formula automatically adjusts dequantization scale per context length
 
-### Custom codebooks
-
-Trained codebooks are included in `codebooks/`. The defaults are compiled into the CUDA kernels, but you can override them:
-
-```sh
-TURBO_TCQ_CB=codebooks/3bit/product_aware_iter080.bin \
-TURBO_TCQ_CB2=codebooks/2bit/product_aware_iter090.bin \
-./build/bin/llama-server -m model.gguf -ngl 99 -fa \
-  -ctk turbo3_tcq -ctv turbo3_tcq
-```
-
-Codebook training scripts are in `scripts/tcq_train_*.py`.
-
 ## Codecs
 
 These are the individual KV cache codecs the fork ships. In practice you rarely pick one by hand —
@@ -159,6 +146,7 @@ These are the individual KV cache codecs the fork ships. In practice you rarely 
 mainly for testing and comparison.
 
 Measured on Qwen3.6-27B Q6_K at 16K context (18 chunks of the wikitext-2 test set) on an RTX 3090.
+The `turbo3_tcq` and `turbo2_tcq` results use the previous, pre-L12 codebooks.
 Median KL-divergence is versus an f16 KV cache (0 = identical logits); `pp` is prefill throughput on a
 16K prompt and `tg` is decode throughput at 16K depth. Ordered by KL-divergence (quality) — lower is
 better.

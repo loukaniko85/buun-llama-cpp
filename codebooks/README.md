@@ -1,7 +1,18 @@
-# TCQ Codebook Binaries
+# TCQ codebooks
 
-Raw float32 arrays. 3-bit = 512 floats (2048 bytes), 2-bit = 256 floats (1024 bytes).
-Load at runtime via `TURBO_TCQ_CB=<path>` (3-bit) or `TURBO_TCQ_CB2=<path>` (2-bit).
+## Current format (L12)
+
+`turbo3_tcq` and `turbo2_tcq` use the same 4,096 labels in different state orders for K and V.
+The labels are [generated](../scripts/gen-tcq-rank12.py) and compiled into the GPU kernels.
+TCQ3 uses the full search; TCQ2 uses a reduced search for large prefill batches.
+
+Saved states containing pre-L12 TCQ2 or TCQ3 packets require a cold prefill. Upgrade RPC
+clients and workers together because the wire version changed. `turbo1_tcq` is unchanged.
+
+## Legacy codebooks
+
+These benchmark results and binaries are for the former 512-state TCQ3 and 256-state TCQ2
+codecs and predate L12.
 
 ## Best codebooks
 
