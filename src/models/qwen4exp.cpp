@@ -723,6 +723,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     const int64_t hc     = hparams.dsv4_hc_mult;
     const int64_t hc_dim = hc * n_embd;
     const int64_t nt     = x->ne[2];
+    if (x->type != GGML_TYPE_F32) {
+        // BF16 residual (GGML_QWEN4_HC_R16): CUDA folds this cast into the HC post + norm fusion
+        x = ggml_cast(ctx0, x, GGML_TYPE_F32);
+    }
 
     // the fused op has no LoRA hook, so adapters keep the unfused matmuls;
     // supports uniform BF16/Q8_0/FP8 projections as well as mixed Q8_0 down + Q6_K up
@@ -915,6 +919,17 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
             ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
             n_embd, hc, n_tokens, 1);
+    // GGML_QWEN4_HC_R16 (opt-in =1 for >= 1024 tokens on GPU; default off because EXL3 fused HC_POST stays F32): keep 4-stream HC residual in BF16
+    {
+        static const bool r16_env = [] { const char * e = std::getenv("GGML_QWEN4_HC_R16"); return e != nullptr && std::atoi(e) != 0; }();
+        static const int64_t r16_min = [] { const char * e = std::getenv("GGML_QWEN4_HC_R16_MIN"); return (int64_t) (e ? std::atoll(e) : 1024); }();
+        const bool gpu_resident = n_layer > 0 && model.layers[0].hc_attn_norm != nullptr &&
+            model.layers[0].hc_attn_norm->buffer != nullptr &&
+            !ggml_backend_buffer_is_host(model.layers[0].hc_attn_norm->buffer);
+        if (r16_env && gpu_resident && n_tokens >= r16_min && n_embd == 2048 && hc == 4) {
+            res_hc = ggml_cast(ctx0, res_hc, GGML_TYPE_BF16);
+        }
+    }
     cb(res_hc, "hc_init", -1);
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
@@ -975,6 +990,10 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
+    }
+
+    if (res_hc->type != GGML_TYPE_F32) {
+        res_hc = ggml_cast(ctx0, res_hc, GGML_TYPE_F32);
     }
 
     // MTP consumes the wide HC residual before the final output mixer collapses
@@ -1175,7 +1194,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         ggml_tensor *                           inp_pos,
         ggml_tensor *                           kq_mask,
         int *                                   sections,
-        int                                     il) {
+        int                                     il,
+        ggml_tensor *                           k_raw_in,
+        ggml_tensor *                           q_idx_in) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
     const int64_t idx_dim = hparams.indexer_head_size;
@@ -1186,7 +1207,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
 
     // cache rows store raw key | pooled key: pooling precedes norm and rotation, so the raw key gets neither
-    ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur,
+    ggml_tensor * k_raw = k_raw_in ? k_raw_in : build_lora_mm(model.layers[il].index_k_proj, cur,
             model.layers[il].index_k_proj_s, model.layers[il].index_k_proj_in_s);
     cb(k_raw, "indexer_k_raw", il);
 
@@ -1233,7 +1254,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
 
-    ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur,
+    ggml_tensor * q = q_idx_in ? q_idx_in : build_lora_mm(model.layers[il].index_q_proj, cur,
             model.layers[il].index_q_proj_s, model.layers[il].index_q_proj_in_s);
     q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
     q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
@@ -1473,23 +1494,63 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const bool qsa = inp_kpool != nullptr &&
                      hparams.dsv4_compress_ratios[il] > 0;
 
-    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, inp->get_kq_mask(), sections, il) : nullptr;
+    static const bool qsa_bundle_idx = [] {
+        const char * e = std::getenv("LLAMA_QSA_BUNDLE_IDX");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
 
-    // Qwen3Next uses a single Q projection that outputs query + gate
-    ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s, model.layers[il].wq_in_s); // [ (n_embd_head * 2) * n_head, n_tokens ]
-    cb(Qcur_full, "Qcur_full", il);
+    ggml_tensor * k_raw_pre = nullptr;
+    ggml_tensor * q_idx_pre = nullptr;
+    ggml_tensor * Qcur_full = nullptr;
+    ggml_tensor * Kcur      = nullptr;
+    ggml_tensor * Vcur      = nullptr;
+    ggml_tensor * sel       = nullptr;
 
-    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s, model.layers[il].wk_in_s);
-    cb(Kcur, "Kcur", il);
+    if (qsa && qsa_bundle_idx && n_tokens <= 16) {
+        // Schedule indexer k (+ indexer q when sparse) contiguously with Q/K/V so multi-GEMV
+        // fusion executes all 4-5 shared-input projections in a single kernel launch.
+        k_raw_pre = build_lora_mm(model.layers[il].index_k_proj, cur,
+                model.layers[il].index_k_proj_s, model.layers[il].index_k_proj_in_s);
+        const bool need_q_idx = (uint64_t) hparams.indexer_top_k + inp_kpool->kpool - 1 < inp_kpool->n_kv;
+        if (need_q_idx) {
+            q_idx_pre = build_lora_mm(model.layers[il].index_q_proj, cur,
+                    model.layers[il].index_q_proj_s, model.layers[il].index_q_proj_in_s);
+        }
+        Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s, model.layers[il].wq_in_s);
+        cb(Qcur_full, "Qcur_full", il);
+        Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s, model.layers[il].wk_in_s);
+        cb(Kcur, "Kcur", il);
+        Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s, model.layers[il].wv_in_s);
+        cb(Vcur, "Vcur", il);
 
-    ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s, model.layers[il].wv_in_s);
-    cb(Vcur, "Vcur", il);
-
-    if (n_tokens <= 16) {
-        // Schedule Q/K/V projections contiguously for decode/verify multi-GEMV fusion.
+        ggml_build_forward_expand(gf, k_raw_pre);
+        if (q_idx_pre) {
+            ggml_build_forward_expand(gf, q_idx_pre);
+        }
         ggml_build_forward_expand(gf, Qcur_full);
         ggml_build_forward_expand(gf, Kcur);
         ggml_build_forward_expand(gf, Vcur);
+
+        sel = build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, inp->get_kq_mask(), sections, il, k_raw_pre, q_idx_pre);
+    } else {
+        sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, inp->get_kq_mask(), sections, il) : nullptr;
+
+        // Qwen3Next uses a single Q projection that outputs query + gate
+        Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s, model.layers[il].wq_in_s); // [ (n_embd_head * 2) * n_head, n_tokens ]
+        cb(Qcur_full, "Qcur_full", il);
+
+        Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s, model.layers[il].wk_in_s);
+        cb(Kcur, "Kcur", il);
+
+        Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s, model.layers[il].wv_in_s);
+        cb(Vcur, "Vcur", il);
+
+        if (n_tokens <= 16) {
+            // Schedule Q/K/V projections contiguously for decode/verify multi-GEMV fusion.
+            ggml_build_forward_expand(gf, Qcur_full);
+            ggml_build_forward_expand(gf, Kcur);
+            ggml_build_forward_expand(gf, Vcur);
+        }
     }
 
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
@@ -1633,7 +1694,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
 
-    ggml_tensor * state = build_rs_in(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+    ggml_tensor * state = build_rs_in(inp, ssm_states_all, hparams.n_embd_s(), n_seqs, /*multi_token_view =*/ true);
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
 
@@ -1720,23 +1781,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
-    // Compute the independent shared-expert MLP before routed MoE so that
-    // routed down_exps -> weighted reduction -> shared_gate_add -> hc_post
-    // sit contiguously in the graph for backend fusion.
-    ggml_tensor * ffn_shexp = nullptr;
-    if (model.layers[il].ffn_up_shexp != nullptr) {
-        ffn_shexp =
-            build_ffn(cur,
-                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
-                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
-                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
-                NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il,
-                model.layers[il].ffn_up_shexp_in_s, model.layers[il].ffn_gate_shexp_in_s, model.layers[il].ffn_down_shexp_in_s);
-        cb(ffn_shexp, "ffn_shexp", il);
-        ggml_build_forward_expand(gf, ffn_shexp);
-    }
-
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1757,6 +1801,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             model.layers[il].ffn_gate_exps_in_s,
             model.layers[il].ffn_down_exps_in_s);
     cb(moe_out, "ffn_moe_out", il);
+
+    // Compute the shared-expert MLP immediately after routed MoE so that
+    // routed MoE -> shared MLP -> shared_gate_add -> hc_post sit contiguously
+    // in the graph for single-launch backend fusion on decode (and shared_gate_add
+    // -> hc_post remains contiguous on prefill).
+    ggml_tensor * ffn_shexp = nullptr;
+    if (model.layers[il].ffn_up_shexp != nullptr) {
+        ffn_shexp =
+            build_ffn(cur,
+                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
+                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
+                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
+                NULL,
+                LLM_FFN_SILU, LLM_FFN_PAR, il,
+                model.layers[il].ffn_up_shexp_in_s, model.layers[il].ffn_gate_shexp_in_s, model.layers[il].ffn_down_shexp_in_s);
+        cb(ffn_shexp, "ffn_shexp", il);
+        ggml_build_forward_expand(gf, ffn_shexp);
+    }
 
     // shared experts, as in the Qwen3Next reference
     if (ffn_shexp != nullptr) {
@@ -2415,7 +2477,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     };
 
     key = grouped_norm(key, model.layers[il].ple_norm_key);
-    ggml_tensor * query = grouped_norm(hidden, model.layers[il].ple_norm_query);
+    ggml_tensor * query = grouped_norm(hidden->type == GGML_TYPE_F32 ? hidden : ggml_cast(ctx0, hidden, GGML_TYPE_F32),
+            model.layers[il].ple_norm_query);
 
     // per-stream dot product, then a signed square root before the sigmoid
     ggml_tensor * s = ggml_sum_rows(ctx0, ggml_mul(ctx0, key, query));

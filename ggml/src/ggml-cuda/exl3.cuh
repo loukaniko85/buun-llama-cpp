@@ -69,6 +69,11 @@ constexpr int GGML_CUDA_EXL3_MULTI_MAX = 6;
 bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
         ggml_tensor * sigmoid_dst = nullptr);
 
+// Fuse single-token EXL3 K=5/6 MUL_MAT with a trailing identity-comb DSV4_HC_POST (4-stream residual update).
+// Supports in-place hc_dst == hc_res. Returns false (nothing launched) when unsupported.
+bool ggml_cuda_exl3_mul_mat_hc_post(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
+        const ggml_tensor * hc_res, const ggml_tensor * hc_inj, float hc_inj_scale, ggml_tensor * hc_dst);
+
 // MUL_MAT_ID with EXL3 experts: grouped kernel (no host sync) for decode shapes; src[3] = svh
 // [n, n_expert], src[4] = suh [k, n_expert].
 bool ggml_cuda_exl3_mul_mat_id_fast(const ggml_tensor * dst);
@@ -98,7 +103,9 @@ bool ggml_cuda_exl3_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
 // or arch is unsupported.
 bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate,
     const ggml_tensor * down, float limit, const ggml_tensor * weights, const ggml_tensor * sh_up,
-    const ggml_tensor * sh_gate, const ggml_tensor * sh_down, ggml_tensor * dst, bool dst_aliases_src);
+    const ggml_tensor * sh_gate, const ggml_tensor * sh_down, ggml_tensor * dst, bool dst_aliases_src,
+    const ggml_tensor * sh_gate_w = nullptr, bool sh_gate_round_x_bf16 = false,
+    const ggml_tensor * hc_res = nullptr, const ggml_tensor * hc_inj = nullptr, float hc_inj_scale = 0.0f);
 
 // CPU MoE-cache bridge: dot products of packed weights and pre-transformed
 // F16-rounded F32 activations. The caller owns both Hadamard transforms.
