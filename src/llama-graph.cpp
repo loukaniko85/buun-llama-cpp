@@ -374,9 +374,29 @@ bool llm_graph_input_dflash_stage_rows::can_reuse(const llm_graph_params & param
 
 void llm_graph_input_dflash_stage_rows::set_input(const llama_ubatch * ubatch) {
     GGML_ASSERT(rows);
+    // Standalone prompt injection passes the row map for the entire batch.
+    // A non-unified draft KV cache can split it into equal-length ubatches,
+    // even when the original batch fits in n_ubatch. Fused token cycles
+    // instead supply a separate injection prefix, not one row per token.
+    if (ubatch->embd && !ubatch->token && ubatch->data && rows->ne[0] == ubatch->n_tokens) {
+        const auto & indices = ubatch->data->batch_idxs;
+        GGML_ASSERT(indices.size() == ubatch->n_tokens);
+        for (size_t i = 0; i < indices.size(); ++i) {
+            if (indices[i] == (int32_t) i && indices.size() == inject_rows.size()) {
+                continue;
+            }
+            std::vector<int32_t> mapped;
+            mapped.reserve(indices.size());
+            for (int32_t idx : indices) {
+                GGML_ASSERT(idx >= 0 && (size_t) idx < inject_rows.size());
+                mapped.push_back(inject_rows[idx]);
+            }
+            ggml_backend_tensor_set(rows, mapped.data(), 0, mapped.size() * sizeof(int32_t));
+            return;
+        }
+    }
     GGML_ASSERT((int64_t) inject_rows.size() == rows->ne[0] &&
             "dflash staged inject: row count mismatch (llama_set_dflash_inject_rows before decode)");
-    GGML_UNUSED(ubatch);
 
     ggml_backend_tensor_set(rows, inject_rows.data(), 0,
             rows->ne[0] * ggml_element_size(rows));
@@ -2297,12 +2317,11 @@ void llm_graph_context::build_mtp_chain_out(
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, tok, cparams.mtp_chain_tok));
 
     if (cparams.mtp_chain_p != nullptr) {
-        // confidence as the step-by-step drafter's top-10 sampler reports it
+        // Full-head softmax top-1 probability (avoids top-10 renormalization
+        // inflating flat distributions while launching fewer kernels).
         const int64_t n_vocab_head = logits->ne[0];
-        const int64_t n_cand       = std::min<int64_t>(10, n_vocab_head);
-        ggml_tensor * cand = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, logits, 1, n_vocab_head), ggml_top_k(ctx0, logits, n_cand));
-        cand = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, cand, n_cand, 1));
-        ggml_tensor * p = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, cand, 1, n_cand), ggml_argmax(ctx0, cand));
+        ggml_tensor * probs = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, logits, n_vocab_head, 1));
+        ggml_tensor * p = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, probs, 1, n_vocab_head), ggml_argmax(ctx0, probs));
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, p, cparams.mtp_chain_p));
     }
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, h_next, cparams.mtp_chain_h));

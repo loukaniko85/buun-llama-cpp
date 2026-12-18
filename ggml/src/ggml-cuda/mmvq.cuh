@@ -50,9 +50,33 @@ bool ggml_cuda_mul_mat_vec_q_mul_in_sc(ggml_backend_cuda_context & ctx,
 // cache on (src1 tensor, data pointer, src0 type layout, size, ne10_padded, graph epoch).
 size_t ggml_cuda_tensor_span_bytes(const ggml_tensor * t);
 bool   ggml_cuda_q8_cacheable(const ggml_backend_cuda_context & ctx, size_t q8_bytes);
+bool   ggml_cuda_q8_cacheable_read(const ggml_backend_cuda_context & ctx, size_t q8_bytes);
 char * ggml_cuda_q8_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type_src0,
                                 size_t q8_bytes, int64_t ne10_padded);
-void   ggml_cuda_q8_cache_invalidate_range(ggml_backend_cuda_context & ctx, const void * data, size_t nbytes);
+char * ggml_cuda_q8_cache_claim_raw(ggml_backend_cuda_context & ctx, const void * data, size_t src_bytes,
+                                    ggml_type type_src0, size_t q8_bytes, int64_t ne10_padded);
+void   ggml_cuda_q8_cache_reset_fresh_raw();
+const void * ggml_cuda_q8_cache_fresh_raw_data();
+void   ggml_cuda_q8_cache_invalidate_range(ggml_backend_cuda_context & ctx, const void * data, size_t nbytes,
+                                           const void * skip_raw_data = nullptr);
+
+// The portable BF16 router also takes this pointer, always null on HIP/MUSA.
+struct moe_group_table {
+    int32_t n_groups;
+    int32_t expert_id[64];
+    int32_t group_off[65];
+    int32_t pair_tok[64];
+    int32_t pair_slot[64];
+};
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Persistent per-context device-side moe_group_table cache shared between fused router top-k and grouped
+// MoE kernels on stream 0 (freed on context destruction after stream drain).
+moe_group_table * ggml_cuda_moe_group_table_claim(ggml_backend_cuda_context & ctx, const void * ids_data, size_t ids_bytes, int n_used, int n_tok);
+void              ggml_cuda_moe_group_table_invalidate(ggml_backend_cuda_context & ctx, const void * data, size_t nbytes);
+uint64_t          ggml_cuda_moe_group_table_claim_gen();
+void              ggml_cuda_moe_group_table_release_ctx(const ggml_backend_cuda_context * ctx);
+#endif
 
 void ggml_cuda_mul_mat_vec_q_fwht(ggml_backend_cuda_context & ctx,
     const ggml_tensor * input, const ggml_tensor * signs, ggml_tensor * dst);
@@ -199,6 +223,20 @@ void ggml_cuda_moe_cache_mmv_fused(
     int64_t slot_stride_bytes, int64_t n_hits, int64_t act_rows,
     float up_min, float up_max, float gate_min, float gate_max,
     cudaStream_t stream);
+
+bool ggml_cuda_op_shexp_gate_scale_t1(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor * shgate_w,
+    const ggml_tensor * shgate_x,
+    ggml_tensor * shexp_out);
+
+bool ggml_cuda_op_shexp_down_q8_0_gated_t1(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor * down_w,
+    const ggml_tensor * glu,
+    const ggml_tensor * shgate_w,
+    const ggml_tensor * shgate_x,
+    ggml_tensor * shexp_out);
 
 #ifdef GGML_CUDA_MOE_CACHE_FLAT_HITS_TEST_INSTRUMENTATION
 void ggml_cuda_moe_cache_flat_hits_test_stats_reset();

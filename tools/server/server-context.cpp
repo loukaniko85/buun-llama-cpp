@@ -16735,6 +16735,21 @@ private:
             return false;
         }
         const size_t common = source.prompt.tokens.get_common_prefix(task.tokens);
+        // A long answer can push a short prompt past the retention threshold.
+        // Retrying that same prompt rewinds the answer, not the input. Don't
+        // synchronously archive the discarded answer. This is a size gate on
+        // displacement only; live prefix credit still uses message spans.
+        const auto & prev = source.task_prev;
+        if (common == task.tokens.size() && common > 0 &&
+            common < SERVER_PROMPT_CACHE_MIN_RETENTION_REUSE_TOKENS &&
+            slots.size() == 1 && !resume_keeps_sources_live() &&
+            prev && prev->type == SERVER_TASK_TYPE_COMPLETION && !prev->is_parent() &&
+            prev->tokens.size() == common && !prev->tokens.has_media() &&
+            !task.tokens.has_media() && !source.prompt.tokens.has_media() &&
+            source.lora.empty() && task.params.lora.empty() && params_base.lora_adapters.empty() &&
+            prev->tokens.get_common_prefix(task.tokens) == common) {
+            return false;
+        }
         return common < source.prompt.tokens.size() - common;
     }
 
@@ -22152,6 +22167,22 @@ private:
                         // the lifecycle owner is guaranteed to refuse.
                         do_checkpoint = false;
                     }
+                    // Skip saving multi-tens-of-MB hybrid recurrent checkpoints (e.g. Qwen4 63 MiB
+                    // GDN state) for tiny prompts (< LLAMA_CHECKPOINT_MIN_RECURRENT_TOKENS, default 64):
+                    // saving + restoring tens of MB over PCIe is much slower than re-prefilling.
+                    if (do_checkpoint) {
+                        static const int64_t min_recurrent_ckpt_tokens = []() -> int64_t {
+                            const char * e = std::getenv("LLAMA_CHECKPOINT_MIN_RECURRENT_TOKENS");
+                            return e ? std::atoll(e) : 64;
+                        }();
+                        if (min_recurrent_ckpt_tokens > 0 && ckpt_n_tokens < min_recurrent_ckpt_tokens) {
+                            const size_t est_ckpt_bytes =
+                                llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                            if (est_ckpt_bytes >= (size_t(16) << 20)) {
+                                do_checkpoint = false;
+                            }
+                        }
+                    }
                     std::list<common_prompt_checkpoint> staged;
                     if (do_checkpoint) {
                         // Stage the complete checkpoint in a detached list node before evicting
@@ -22812,7 +22843,7 @@ private:
                 }
             }
         }
-        ctx_tgt->set_dflash_target_argmax(dflash_target_argmax_k);
+        ctx_tgt->set_dflash_target_argmax(dflash_target_argmax_k, /*ids_only=*/true);
 
         // DFlash2's target verification is the only workload for which MMQ has
         // beaten Ampere's normal MMVQ choice. Arm the hint for

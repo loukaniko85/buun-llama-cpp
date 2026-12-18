@@ -1764,8 +1764,9 @@ struct ggml_backend_cuda_context {
     };
 
     struct {
-        q8_cache_entry entries[2];
+        q8_cache_entry entries[4];
         uint64_t       tick = 0;
+        const char *   aux_pinned_ptr = nullptr; // live slot read by pending aux stream 1
         std::vector<char *> retired;             // outgrown buffers, freed at teardown
     } q8_cache;
 
@@ -1842,6 +1843,20 @@ struct ggml_backend_cuda_context {
         bool                used_in_graph = false;
         std::vector<void *> retired;
     } hc_bf16_sidecar;
+    // Only bypass a materialized mask if the graph proved the compact input stays live.
+    std::unordered_set<const ggml_tensor *> qsa_deferred_mask_repeats;
+    // Precomputed 1-bit-per-32-cell occupied-tile bitmap produced by sel_mask_topk_kernel
+    // and consumed by flash_attn_ext_f16 (replaces dense mask scan with bitmap lookup).
+    struct {
+        uint32_t *          ptr           = nullptr;
+        size_t              cap           = 0;
+        const ggml_tensor * mask          = nullptr;
+        int64_t             n_kv          = 0;
+        int64_t             n_tokens      = 0;
+        int64_t             n_words       = 0;
+        bool                used_in_graph = false;
+        std::vector<void *> retired;
+    } sel_tile_bmp;
     // Graph-proven single-consumer recurrent outputs may be normalized,
     // gated, and row-quantized directly into their F32-sized allocation.
     std::unordered_set<const ggml_tensor *> int8_channel_activations;
@@ -1939,6 +1954,79 @@ struct ggml_backend_cuda_context {
         hc_bf16_sidecar.cap           = alloc_bytes;
         hc_bf16_sidecar.used_in_graph = false;
         return new_ptr;
+    }
+
+    void invalidate_sel_tile_bmp() {
+        sel_tile_bmp.mask     = nullptr;
+        sel_tile_bmp.n_kv     = 0;
+        sel_tile_bmp.n_tokens = 0;
+        sel_tile_bmp.n_words  = 0;
+    }
+
+    uint32_t * acquire_sel_tile_bmp(
+            const ggml_tensor * mask, int64_t n_kv, int64_t n_tokens, int64_t & out_n_words, cudaStream_t stream) {
+        invalidate_sel_tile_bmp();
+        if (mask == nullptr || n_kv <= 0 || n_tokens <= 0) {
+            return nullptr;
+        }
+        const int64_t n_words = (n_kv + 1023) >> 10;
+        const size_t  nbytes  = (size_t) n_words * (size_t) n_tokens * sizeof(uint32_t);
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool capturing = external_capture ||
+            (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+             cap_status != cudaStreamCaptureStatusNone);
+        if (sel_tile_bmp.ptr == nullptr || sel_tile_bmp.cap < nbytes) {
+            if (capturing) {
+                return nullptr;
+            }
+            size_t alloc_bytes = std::max(nbytes, size_t(1024 * 1024));
+            if (sel_tile_bmp.cap > 0) {
+                alloc_bytes = std::max(alloc_bytes, sel_tile_bmp.cap * 2);
+            }
+            void * new_ptr = nullptr;
+            if (cudaMalloc(&new_ptr, alloc_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return nullptr;
+            }
+            if (sel_tile_bmp.ptr != nullptr) {
+                if (sel_tile_bmp.used_in_graph) {
+                    sel_tile_bmp.retired.push_back(sel_tile_bmp.ptr);
+                } else {
+                    (void) cudaStreamSynchronize(stream);
+                    (void) cudaFree(sel_tile_bmp.ptr);
+                }
+            }
+            sel_tile_bmp.ptr           = static_cast<uint32_t *>(new_ptr);
+            sel_tile_bmp.cap           = alloc_bytes;
+            sel_tile_bmp.used_in_graph = false;
+        }
+        if (capturing) {
+            sel_tile_bmp.used_in_graph = true;
+        }
+        sel_tile_bmp.mask     = mask;
+        sel_tile_bmp.n_kv     = n_kv;
+        sel_tile_bmp.n_tokens = n_tokens;
+        sel_tile_bmp.n_words  = n_words;
+        out_n_words           = n_words;
+        return sel_tile_bmp.ptr;
+    }
+
+    const uint32_t * lookup_sel_tile_bmp(
+            const ggml_tensor * mask, int64_t n_kv, int64_t n_tokens, int64_t & out_n_words) const {
+        // Allocator addresses can be reused by an unrelated mask in this graph.
+        while (mask && (mask->op == GGML_OP_RESHAPE || mask->op == GGML_OP_VIEW) &&
+                mask->src[0] && mask->data == mask->src[0]->data) {
+            mask = mask->src[0];
+        }
+        if (sel_tile_bmp.ptr != nullptr &&
+                sel_tile_bmp.mask == mask &&
+                sel_tile_bmp.n_kv == n_kv &&
+                sel_tile_bmp.n_tokens == n_tokens) {
+            out_n_words = sel_tile_bmp.n_words;
+            return sel_tile_bmp.ptr;
+        }
+        out_n_words = 0;
+        return nullptr;
     }
 
     bool consume_int8_channel_activation(const ggml_tensor * tensor) {
@@ -2067,12 +2155,14 @@ struct ggml_backend_cuda_context {
     const ggml_tensor * last_nvfp4_moe_bf16_dst = nullptr;
     int                 last_nvfp4_moe_gemv_stream = -1;
 
-    // Auxiliary stream (stream 1) fork/join state for overlapping independent
-    // subgraphs (e.g. qwen35_recurrent_gates vs qkvz + conv) inside CUDA graphs.
+    // Auxiliary stream (stream 1) fork/join state for overlapping independent subgraphs
+    // (shared-expert MLP vs router + MoE up, GDN recurrent gates vs qkvz+conv, QSA kpool update vs qkv)
+    // inside eager execution and CUDA graphs.
     cudaEvent_t         aux_fork_ev    = nullptr;
     cudaEvent_t         aux_join_ev    = nullptr;
     const ggml_tensor * aux_pending_t0 = nullptr;
     const ggml_tensor * aux_pending_t1 = nullptr;
+    const ggml_tensor * aux_pending_t2 = nullptr;
 
     void ensure_aux_events() {
         if (aux_fork_ev == nullptr) {
@@ -2092,9 +2182,24 @@ struct ggml_backend_cuda_context {
             CUDA_CHECK(cudaStreamWaitEvent(stream(device, 0), aux_join_ev));
             aux_pending_t0 = nullptr;
             aux_pending_t1 = nullptr;
+            aux_pending_t2 = nullptr;
+            q8_cache.aux_pinned_ptr = nullptr;
         }
     }
 
+    void join_aux_stream_nothrow() noexcept {
+        if (aux_pending_t0 != nullptr) {
+            if (streams[device][0] != nullptr && aux_join_ev != nullptr) {
+                if (cudaStreamWaitEvent(streams[device][0], aux_join_ev) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                }
+            }
+            aux_pending_t0 = nullptr;
+            aux_pending_t1 = nullptr;
+            aux_pending_t2 = nullptr;
+            q8_cache.aux_pinned_ptr = nullptr;
+        }
+    }
     explicit ggml_backend_cuda_context(int device) :
         device(device),
         name(GGML_CUDA_NAME + std::to_string(device)) {
@@ -2202,6 +2307,14 @@ struct ggml_backend_cuda_context {
         void *      ptr   = nullptr;
         cudaEvent_t event = nullptr;
     };
+    // Each head owns its index and stream-0 scratch in one graph-stable allocation.
+    struct pruned_head_entry {
+        const void * weights;
+        int          cols;
+        int          rows;
+        void *       allocation;
+    };
+    std::vector<pruned_head_entry> pruned_heads;
     std::vector<bf16_packed_weight_entry>                                              bf16_packed_weights;
     size_t                                                                             bf16_packed_weights_bytes = 0;
     std::unordered_map<cached_weight_key, cached_weight_entry, cached_weight_key_hash> loop_ctrl_wd_f16_cache;

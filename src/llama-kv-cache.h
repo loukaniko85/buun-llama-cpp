@@ -256,6 +256,8 @@ public:
     uint32_t get_size()     const;
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
+    bool     has_shared_cells() const;
+    uint32_t get_kv_pad_floor(uint32_t n_used = 0) const { return get_pad_floor(n_used); }
     uint32_t get_stream_for_seq(llama_seq_id seq_id) const;
     bool state_empty() const;
 
@@ -1547,7 +1549,7 @@ private:
     void vbr_ownership_rebuild();  // import/install-boundary ownership-index rebuild (sanctioned scan)
     void vbr_ownership_update_all_seqs(uint32_t stream, uint32_t cell, llama_pos pos,
                                        bool add, llama_seq_id exclude_seq = -1);
-    void     vbr_shrink_watermark();                  // occupancy dropped: release phantom tail pages
+    void     vbr_shrink_watermark(uint32_t wm_floor = 0); // occupancy dropped: release phantom tail pages
     void     vbr_invalidate_dirty_stash();            // one dirty-stash settlement implementation
     bool     vbr_promote_next(uint32_t wm_next);      // occupancy dropped: re-promote one container
     void     vbr_floor_clamp_order();
@@ -1605,7 +1607,7 @@ private:
     // its side is not flag-pinned — every degrade/promote/sim walk must use this predicate
     bool vbr_unit_movable(ggml_type t, bool is_v) const;
     uint32_t vbr_watermark_cells(uint32_t extra_tokens) const;
-    uint32_t get_pad_floor() const; // model-scoped attention read padding, also used by scratch sizing
+    uint32_t get_pad_floor(uint32_t n_used = 0) const; // model-scoped attention read padding, also used by scratch sizing
     enum class vbr_degrade_result {
         applied,
         exhausted,
@@ -1788,12 +1790,12 @@ public:
             stream_copy_info sc_info);
 
     // used to create a batch processing context from a batch
-    // batch_stable: allow every ubatch to read up to the batch's last cell (caches sharing a KQ mask must agree)
+    // Default to the local device layout. Caches sharing a KQ mask pass the primary cache's decision.
     llama_kv_cache_context(
             llama_kv_cache * kv,
             slot_info_vec_t sinfos,
             std::vector<llama_ubatch> ubatches,
-            bool batch_stable = true);
+            std::optional<bool> batch_stable = std::nullopt);
 
     virtual ~llama_kv_cache_context();
 
@@ -1803,6 +1805,7 @@ public:
 
     bool next()  override;
     bool apply() override;
+    bool update_preserves_graphs() const override { return preserve_graphs; }
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
@@ -1882,6 +1885,7 @@ private:
     //
 
     bool do_shift = false;
+    bool preserve_graphs = false;
 
     stream_copy_info sc_info;
 

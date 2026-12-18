@@ -1,6 +1,7 @@
 #include "ggml-cuda/common.cuh"
 #include "ggml.h"
 #include "mmvf.cuh"
+#include "mmvq.cuh"
 #include "topk-moe.cuh"
 #include "inkling2.cuh"
 
@@ -713,7 +714,7 @@ static __global__ void router_gemv_t1_topk_bf16_r2(const nv_bfloat16 * w, const 
     if constexpr (n_experts == 256 && !has_bias) {
         if (n_expert_used == 8 && config.with_norm &&
                 !config.use_sigmoid && !config.use_sqrt_softplus && !config.delayed_softmax &&
-                config.norm_bias == 0.0f && clamp_val <= 1e-10f) {
+                config.norm_bias == 0.0f && clamp_val <= 0.015625f) {
             uint64_t keys[8];
             uint64_t my_best = 0ull;
 #pragma unroll
@@ -784,7 +785,8 @@ static __global__ void router_gemv_t1_topk_bf16_rn(const nv_bfloat16 * __restric
         float * __restrict__ logits, float * __restrict__ weights, int32_t * __restrict__ ids,
         const float * __restrict__ bias, unsigned int * ticket_counter,
         const int k, const int64_t s_w, const int n_expert_used, const float clamp_val,
-        const float scale_val, const topk_moe_config config) {
+        const float scale_val, const topk_moe_config config,
+        block_q8_1 * __restrict__ out_q8_swiz) {
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
     const int tid  = warp * WARP_SIZE + lane; // 0..255
@@ -840,6 +842,17 @@ static __global__ void router_gemv_t1_topk_bf16_rn(const nv_bfloat16 * __restric
         if (lane == 0) {
             logits[row0 + warp] = total;
         }
+    } else if (out_q8_swiz != nullptr && warp == 4) {
+        const int ib = (int) blockIdx.x;
+        const float xi = x[ib * 32 + lane];
+        float amax = warp_reduce_max<32>(fabsf(xi));
+        float sum  = warp_reduce_sum<32>(xi);
+        const float d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+        out_q8_swiz[ib].qs[2 * (lane & 15) + (lane >> 4)] = q;
+        if (lane == 0) {
+            out_q8_swiz[ib].ds = make_half2(d, sum);
+        }
     }
 
     if (ggml_cuda_block_ticket(ticket_counter) != gridDim.x - 1) {
@@ -861,7 +874,7 @@ static __global__ void router_gemv_t1_topk_bf16_rn(const nv_bfloat16 * __restric
     if constexpr (n_experts == 256 && !has_bias) {
         if (n_expert_used == 8 && config.with_norm &&
                 !config.use_sigmoid && !config.use_sqrt_softplus && !config.delayed_softmax &&
-                config.norm_bias == 0.0f && clamp_val <= 1e-10f) {
+                config.norm_bias == 0.0f && clamp_val <= 0.015625f) {
             uint64_t keys[8];
             uint64_t my_best = 0ull;
 #pragma unroll
@@ -910,6 +923,306 @@ static __global__ void router_gemv_t1_topk_bf16_rn(const nv_bfloat16 * __restric
     }
     topk_moe_select<n_experts, has_bias>(wt, weights, ids, bias, true, n_expert_used, clamp_val, scale_val, config, lane);
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Single-wave Ampere-tuned BF16 router GEMV + fused top-k for speculative verify (T = 2..4, 64 CTAs on 82 SMs):
+// Loads 4 BF16 expert rows ONCE across all nt tokens, piggybacks swizzled IQ4_XS q8_1 quantization onto idle
+// warps 4..4+nt-1, runs parallel per-token top-k in warps 0..nt-1 on the last block, and fuses 32-lane bitonic
+// expert grouping into out_grp_tbl (eliminating both quantize_q8_1 and moe_group_ids_kernel on stream 0).
+template <int n_experts, bool has_bias, int RPB, int nt>
+__launch_bounds__(8 * WARP_SIZE, 2)
+static __global__ void router_gemv_multi_topk_bf16_rn(
+        const nv_bfloat16 * __restrict__ w, const float * __restrict__ x,
+        float * __restrict__ logits, float * __restrict__ weights, int32_t * __restrict__ ids,
+        const float * __restrict__ bias, unsigned int * ticket_counter,
+        const int k, const int64_t s_w, const int64_t s_x, const int n_expert_used,
+        const float clamp_val, const float scale_val, const topk_moe_config config,
+        block_q8_1 * __restrict__ out_q8_swiz, moe_group_table * __restrict__ out_grp_tbl) {
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid  = warp * WARP_SIZE + lane; // 0..255
+    const int row0 = blockIdx.x * RPB;
+
+    constexpr int STEP = 8 * WARP_SIZE * 8; // 2048 elements per pass across all 256 threads
+    float acc[nt][RPB] = {};
+
+    ggml_cuda_pdl_sync();
+    for (int c = tid * 8; c < k; c += STEP) {
+        int4 raws[RPB];
+#pragma unroll
+        for (int ri = 0; ri < RPB; ++ri) {
+            raws[ri] = router_load_bf16_cs(w + int64_t(row0 + ri) * s_w + c);
+        }
+        float4 x0[nt], x1[nt];
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            x0[t] = *reinterpret_cast<const float4 *>(x + (int64_t) t * s_x + c);
+            x1[t] = *reinterpret_cast<const float4 *>(x + (int64_t) t * s_x + c + 4);
+        }
+#pragma unroll
+        for (int ri = 0; ri < RPB; ++ri) {
+            const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&raws[ri]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            const float2 w0 = __bfloat1622float2(h[0]);
+            const float2 w1 = __bfloat1622float2(h[1]);
+            const float2 w2 = __bfloat1622float2(h[2]);
+            const float2 w3 = __bfloat1622float2(h[3]);
+#else
+            const float2 w0 = make_float2(__bfloat162float(h[0].x), __bfloat162float(h[0].y));
+            const float2 w1 = make_float2(__bfloat162float(h[1].x), __bfloat162float(h[1].y));
+            const float2 w2 = make_float2(__bfloat162float(h[2].x), __bfloat162float(h[2].y));
+            const float2 w3 = make_float2(__bfloat162float(h[3].x), __bfloat162float(h[3].y));
+#endif
+#pragma unroll
+            for (int t = 0; t < nt; ++t) {
+                acc[t][ri] += w0.x * x0[t].x + w0.y * x0[t].y + w1.x * x0[t].z + w1.y * x0[t].w +
+                              w2.x * x1[t].x + w2.y * x1[t].y + w3.x * x1[t].z + w3.y * x1[t].w;
+            }
+        }
+    }
+
+    __shared__ float s_part[nt][RPB][8];
+#pragma unroll
+    for (int t = 0; t < nt; ++t) {
+#pragma unroll
+        for (int ri = 0; ri < RPB; ++ri) {
+            const float s = warp_reduce_sum(acc[t][ri]);
+            if (lane == 0) {
+                s_part[t][ri][warp] = s;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp < RPB) {
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            float total = lane < 8 ? s_part[t][warp][lane] : 0.0f;
+#pragma unroll
+            for (int off = 4; off >= 1; off >>= 1) {
+                total += __shfl_xor_sync(0xffffffffu, total, off, 8);
+            }
+            if (lane == 0) {
+                logits[t * n_experts + row0 + warp] = total;
+            }
+        }
+    } else if (out_q8_swiz != nullptr && warp < RPB + nt) {
+        const int t  = warp - RPB;
+        const int ib = (int) blockIdx.x; // 0..63
+        const float xi = x[(int64_t) t * s_x + ib * 32 + lane];
+        float amax = warp_reduce_max<32>(fabsf(xi));
+        float sum  = warp_reduce_sum<32>(xi);
+        const float d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+        block_q8_1 * dst_b = out_q8_swiz + t * 64 + ib;
+        dst_b->qs[2 * (lane & 15) + (lane >> 4)] = q;
+        if (lane == 0) {
+            dst_b->ds = make_half2(d, sum);
+        }
+    }
+
+    if (ggml_cuda_block_ticket(ticket_counter) != gridDim.x - 1) {
+        return;
+    }
+
+    ggml_cuda_pdl_lc();
+
+    if (warp < nt) {
+        const int t = warp;
+        float wt[topk_moe_experts_per_thread(n_experts)];
+#pragma unroll
+        for (int i = 0; i < n_experts; i += WARP_SIZE) {
+            const int expert  = i + lane;
+            wt[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ?
+                __ldcg(logits + t * n_experts + expert) : -INFINITY;
+        }
+        float   * w_tok   = weights + (int64_t) t * n_expert_used;
+        int32_t * ids_tok = ids     + (int64_t) t * n_experts;
+        if constexpr (n_experts == 256 && !has_bias) {
+            if (n_expert_used == 8 && config.with_norm &&
+                    !config.use_sigmoid && !config.use_sqrt_softplus && !config.delayed_softmax &&
+                    config.norm_bias == 0.0f && clamp_val <= 0.015625f) {
+                uint64_t keys[8];
+                uint64_t my_best = 0ull;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint64_t ky = router_score_id_key(wt[i], lane + i * 32);
+                    keys[i] = ky;
+                    if (ky > my_best) { my_best = ky; }
+                }
+                int   sel_e[8];
+                float sel_v[8];
+#pragma unroll
+                for (int k_i = 0; k_i < 8; ++k_i) {
+                    uint64_t win = my_best;
+#pragma unroll
+                    for (int off = 16; off >= 1; off >>= 1) {
+                        const uint64_t other = __shfl_xor_sync(0xFFFFFFFFu, win, off);
+                        if (other > win) { win = other; }
+                    }
+                    sel_e[k_i] = (int) (0xFFFFFFFFu - (uint32_t) (win & 0xFFFFFFFFull));
+                    sel_v[k_i] = router_score_from_key(win);
+                    if (my_best == win) {
+                        uint64_t nxt = 0ull;
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            if (keys[i] == win) {
+                                keys[i] = 0ull;
+                            } else if (keys[i] > nxt) {
+                                nxt = keys[i];
+                            }
+                        }
+                        my_best = nxt;
+                    }
+                }
+                if (lane < 8) {
+                    const float ex = expf(sel_v[lane] - sel_v[0]);
+                    float esum = ex;
+                    esum += __shfl_xor_sync(0x000000FFu, esum, 4);
+                    esum += __shfl_xor_sync(0x000000FFu, esum, 2);
+                    esum += __shfl_xor_sync(0x000000FFu, esum, 1);
+                    const float inv_sum = 1.0f / fmaxf(esum, clamp_val);
+                    w_tok[lane]   = ex * inv_sum * scale_val;
+                    ids_tok[lane] = sel_e[lane];
+                }
+            } else {
+                topk_moe_select<n_experts, has_bias>(wt, w_tok, ids_tok, bias, true, n_expert_used, clamp_val, scale_val, config, lane);
+            }
+        } else {
+            topk_moe_select<n_experts, has_bias>(wt, w_tok, ids_tok, bias, true, n_expert_used, clamp_val, scale_val, config, lane);
+        }
+    }
+
+    if (out_grp_tbl == nullptr) {
+        return;
+    }
+    __syncthreads();
+    if (warp != 0) {
+        return;
+    }
+
+    // Fused 32-lane bitonic sort & grouping of <= 64 (tok, slot) pairs into out_grp_tbl.
+    const int N = n_expert_used * nt;
+    if (N <= 32) {
+        uint64_t key = 0xFFFFFFFFFFFFull;
+        if (lane < N) {
+            const int tok  = lane / n_expert_used;
+            const int slot = lane - tok * n_expert_used;
+            const uint32_t exp = (uint32_t) ids[(int64_t) tok * n_experts + slot];
+            key = ((uint64_t) exp << 16) | (uint64_t) ((tok << 8) | slot);
+        }
+#pragma unroll
+        for (int kk = 2; kk <= 32; kk <<= 1) {
+            const bool asc = (lane & kk) == 0;
+#pragma unroll
+            for (int jj = kk >> 1; jj > 0; jj >>= 1) {
+                const uint64_t other = __shfl_xor_sync(0xffffffffu, key, jj);
+                const bool take_min  = (asc == ((lane & jj) == 0));
+                key = take_min ? (key < other ? key : other) : (key > other ? key : other);
+            }
+        }
+        const int32_t  my_exp   = (int32_t) (key >> 16);
+        const uint16_t my_ts    = (uint16_t) (key & 0xFFFFu);
+        const int32_t  prev_exp = __shfl_up_sync(0xffffffffu, my_exp, 1);
+        const int32_t  fwd8_exp = __shfl_down_sync(0xffffffffu, my_exp, 8);
+        const bool is_head = (lane < N) && (lane == 0 || my_exp != prev_exp);
+        const uint32_t head_mask = __ballot_sync(0xffffffffu, is_head);
+        if (lane < N) {
+            out_grp_tbl->pair_tok[lane]  = (int32_t) (my_ts >> 8);
+            out_grp_tbl->pair_slot[lane] = (int32_t) (my_ts & 0xFF);
+        }
+        if (!__any_sync(0xffffffffu, lane + 8 < N && my_exp == fwd8_exp)) {
+            if (is_head) {
+                const int g = __popc(head_mask & ((1u << lane) - 1u));
+                out_grp_tbl->expert_id[g] = my_exp;
+                out_grp_tbl->group_off[g] = lane;
+            }
+            if (lane == 0) {
+                const int ng = __popc(head_mask);
+                out_grp_tbl->group_off[ng] = N;
+                out_grp_tbl->n_groups = ng;
+            }
+            return;
+        }
+    }
+    __shared__ int32_t  s_exp[64];
+    __shared__ uint16_t s_ts[64];
+    for (int idx = lane; idx < 64; idx += 32) {
+        if (idx < N) {
+            const int tok  = idx / n_expert_used;
+            const int slot = idx - tok * n_expert_used;
+            s_exp[idx] = ids[(int64_t) tok * n_experts + slot];
+            s_ts[idx]  = (uint16_t) ((tok << 8) | slot);
+        } else {
+            s_exp[idx] = INT32_MAX;
+            s_ts[idx]  = 0xFFFFu;
+        }
+    }
+    __syncwarp();
+    for (int kk = 2; kk <= 64; kk <<= 1) {
+        for (int jj = kk >> 1; jj > 0; jj >>= 1) {
+            const int mask = jj - 1;
+            const int i    = ((lane & ~mask) << 1) | (lane & mask);
+            const int ixj  = i | jj;
+            const bool asc = (i & kk) == 0;
+            const int32_t  ei = s_exp[i];
+            const int32_t  ej = s_exp[ixj];
+            const uint16_t ti = s_ts[i];
+            const uint16_t tj = s_ts[ixj];
+            const bool do_swap = asc ? (ei > ej || (ei == ej && ti > tj))
+                                     : (ei < ej || (ei == ej && ti < tj));
+            if (do_swap) {
+                s_exp[i] = ej; s_exp[ixj] = ei;
+                s_ts[i]  = tj; s_ts[ixj]  = ti;
+            }
+            __syncwarp();
+        }
+    }
+    const bool h0 = (lane < N) && (lane == 0 || s_exp[lane] != s_exp[lane - 1]);
+    const bool h1 = (lane + 32 < N) && (s_exp[lane + 32] != s_exp[lane + 31]);
+    const uint32_t head_lo = __ballot_sync(0xffffffffu, h0);
+    const uint32_t head_hi = __ballot_sync(0xffffffffu, h1);
+    const int n_lo = __popc(head_lo);
+    const int n_hi = __popc(head_hi);
+    for (int idx = lane; idx < N; idx += 32) {
+        out_grp_tbl->pair_tok[idx]  = (int32_t) (s_ts[idx] >> 8);
+        out_grp_tbl->pair_slot[idx] = (int32_t) (s_ts[idx] & 0xFF);
+    }
+    const bool any_long = __any_sync(0xffffffffu,
+        (lane + 8 < N && s_exp[lane] == s_exp[lane + 8]) ||
+        (lane + 40 < N && s_exp[lane + 32] == s_exp[lane + 40]));
+    if (!any_long) {
+        if ((head_lo >> lane) & 1u) {
+            const int g = __popc(head_lo & ((1u << lane) - 1u));
+            out_grp_tbl->expert_id[g] = s_exp[lane];
+            out_grp_tbl->group_off[g] = lane;
+        }
+        if ((head_hi >> lane) & 1u) {
+            const int g = n_lo + __popc(head_hi & ((1u << lane) - 1u));
+            out_grp_tbl->expert_id[g] = s_exp[lane + 32];
+            out_grp_tbl->group_off[g] = lane + 32;
+        }
+        if (lane == 0) {
+            const int ng = n_lo + n_hi;
+            out_grp_tbl->group_off[ng] = N;
+            out_grp_tbl->n_groups = ng;
+        }
+    } else if (lane == 0) {
+        int ng = 0, p = 0;
+        while (p < N) {
+            const int32_t exp = s_exp[p];
+            int q = p + 1;
+            while (q < N && s_exp[q] == exp && (q - p) < 8) { ++q; }
+            out_grp_tbl->expert_id[ng] = exp;
+            out_grp_tbl->group_off[ng] = p;
+            ++ng;
+            p = q;
+        }
+        out_grp_tbl->group_off[ng] = N;
+        out_grp_tbl->n_groups = ng;
+    }
+}
+#endif
 
 static __device__ __forceinline__ unsigned int router_block_ticket(unsigned int * counter, unsigned int n_blocks) {
     __shared__ unsigned int ticket;
@@ -1143,7 +1456,7 @@ static __global__ void router_gemv_multi_topk_bf16_mma(
     if constexpr (n_experts == 256 && !has_bias) {
         if (n_expert_used == 8 && config.with_norm &&
                 !config.use_sigmoid && !config.use_sqrt_softplus && !config.delayed_softmax &&
-                config.norm_bias == 0.0f && clamp_val <= 1e-10f) {
+                config.norm_bias == 0.0f && clamp_val <= 0.015625f) {
             // Fast pre-softmax uint64 packed-key top-8: softmax(x)_k / sum_top8(softmax(x)_j)
             // equals exp(x_k - max_top8) / sum_top8(exp(x_j - max_top8)), avoiding 256 expf()s
             // and cutting warp shuffles in half with only the winning lane rescanning its 8 keys.
@@ -1207,12 +1520,13 @@ static __global__ void router_gemv_multi_topk_bf16_mma(
 // 2-row-per-CTA BF16 router GEMV + fused top-k for speculative verify (ncols = 5..8):
 // fits 256 experts in 128 CTAs (1 single wave on Blackwell), preloads the entire K=2048 weight row
 // via 16B L2::256B loads before ggml_cuda_pdl_sync(), and reuses each loaded weight across all ncols tokens.
-template <int n_experts, bool has_bias, int ncols, bool static_w>
-__launch_bounds__(8 * WARP_SIZE, 1)
+template <int n_experts, bool has_bias, int ncols, bool static_w, bool fast_top8 = false>
+__launch_bounds__(8 * WARP_SIZE, 2)
 static __global__ void router_gemv_multi_topk_bf16_r2(const nv_bfloat16 * w, const float * x,
         float * logits, float * weights, int32_t * ids, const float * bias, unsigned int * ticket_counter,
         const int k, const int64_t s_w, const int64_t s_x, const int n_expert_used, const float clamp_val,
-        const float scale_val, const topk_moe_config config) {
+        const float scale_val, const topk_moe_config config,
+        block_q8_1 * __restrict__ out_q8_swiz, moe_group_table * __restrict__ out_grp_tbl) {
     const int lane     = threadIdx.x;
     const int warp     = threadIdx.y;
     const int sub_row  = warp >> 2;
@@ -1294,10 +1608,44 @@ static __global__ void router_gemv_multi_topk_bf16_r2(const nv_bfloat16 * w, con
     }
 
     if (ggml_cuda_block_ticket(ticket_counter) != gridDim.x - 1) {
+        // Piggyback swizzled IQ4_XS q8_1 quantization (K=2048 -> 64 blocks) AFTER ticket increment so
+        // the last CTA begins top-k + grouping immediately without waiting for q8_1 stores to flush.
+        if (out_q8_swiz != nullptr && (int) blockIdx.x < 64 && warp < ncols) {
+            const int t  = warp;
+            const int ib = (int) blockIdx.x;
+            const float xi = x[(int64_t) t * s_x + ib * 32 + lane];
+            const float amax = warp_reduce_max<32>(fabsf(xi));
+            const float sum  = warp_reduce_sum<32>(xi);
+            const float d    = amax / 127.0f;
+            const float inv  = amax > 0.0f ? 127.0f / amax : 0.0f;
+            const int8_t q   = (int8_t) __float2int_rn(xi * inv);
+            block_q8_1 * dst_b = out_q8_swiz + t * 64 + ib;
+            dst_b->qs[2 * (lane & 15) + (lane >> 4)] = q;
+            if (lane == 0) {
+                dst_b->ds = make_half2(d, sum);
+            }
+        }
         return;
     }
 
     ggml_cuda_pdl_lc();
+
+    // If the last CTA itself is in 0..63, emit its q8_1 slice before proceeding.
+    if (out_q8_swiz != nullptr && (int) blockIdx.x < 64 && warp < ncols) {
+        const int t  = warp;
+        const int ib = (int) blockIdx.x;
+        const float xi = x[(int64_t) t * s_x + ib * 32 + lane];
+        const float amax = warp_reduce_max<32>(fabsf(xi));
+        const float sum  = warp_reduce_sum<32>(xi);
+        const float d    = amax / 127.0f;
+        const float inv  = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const int8_t q   = (int8_t) __float2int_rn(xi * inv);
+        block_q8_1 * dst_b = out_q8_swiz + t * 64 + ib;
+        dst_b->qs[2 * (lane & 15) + (lane >> 4)] = q;
+        if (lane == 0) {
+            dst_b->ds = make_half2(d, sum);
+        }
+    }
 
     const int t = warp;
     float wt[topk_moe_experts_per_thread(n_experts)];
@@ -1312,12 +1660,149 @@ static __global__ void router_gemv_multi_topk_bf16_r2(const nv_bfloat16 * w, con
     }
     // weights and ids can alias the logits of other tokens
     __syncthreads();
-    if (t >= ncols) {
+    if (t < ncols) {
+        float   * w_tok   = weights + (int64_t) t * n_expert_used;
+        int32_t * ids_tok = ids     + (int64_t) t * n_experts;
+        if constexpr (fast_top8 && n_experts == 256 && !has_bias) {
+            // Compile-time fast top-8 path: dead-code eliminates topk_moe_select fallback to cut register count.
+            uint32_t used = 0u;
+            uint64_t my_best = 0ull;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint64_t ky = router_score_id_key(wt[i], lane + i * 32);
+                if (ky > my_best) { my_best = ky; }
+            }
+            int   my_sel_e = 0;
+            float my_sel_v = 0.0f;
+            float top0_v   = 0.0f;
+#pragma unroll
+            for (int k_i = 0; k_i < 8; ++k_i) {
+                uint64_t win = my_best;
+#pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) {
+                    const uint64_t other = __shfl_xor_sync(0xFFFFFFFFu, win, off);
+                    if (other > win) { win = other; }
+                }
+                const int   win_e = (int) (0xFFFFFFFFu - (uint32_t) (win & 0xFFFFFFFFull));
+                const float win_v = router_score_from_key(win);
+                if (k_i == 0) { top0_v = win_v; }
+                if (lane == k_i) { my_sel_e = win_e; my_sel_v = win_v; }
+                if (my_best == win) {
+                    used |= (1u << (win_e >> 5));
+                    uint64_t nxt = 0ull;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        if ((used & (1u << i)) == 0u) {
+                            const uint64_t ky = router_score_id_key(wt[i], lane + i * 32);
+                            if (ky > nxt) { nxt = ky; }
+                        }
+                    }
+                    my_best = nxt;
+                }
+            }
+            if (lane < 8) {
+                const float ex = expf(my_sel_v - top0_v);
+                float esum = ex;
+                esum += __shfl_xor_sync(0x000000FFu, esum, 4);
+                esum += __shfl_xor_sync(0x000000FFu, esum, 2);
+                esum += __shfl_xor_sync(0x000000FFu, esum, 1);
+                const float inv_sum = 1.0f / fmaxf(esum, clamp_val);
+                w_tok[lane]   = ex * inv_sum * scale_val;
+                ids_tok[lane] = my_sel_e;
+            }
+        } else {
+            topk_moe_select<n_experts, has_bias>(wt, w_tok, ids_tok, bias, true, n_expert_used, clamp_val, scale_val, config, lane);
+        }
+    }
+
+    if (out_grp_tbl == nullptr) {
         return;
     }
-    topk_moe_select<n_experts, has_bias>(
-        wt, weights + (int64_t) t * n_expert_used, ids + (int64_t) t * n_experts,
-        bias, true, n_expert_used, clamp_val, scale_val, config, lane);
+    __syncthreads();
+    if (warp != 0) {
+        return;
+    }
+    // Zero-SMEM 1-warp 32-bit register bitonic sort of <= 64 (tok, slot) pairs into out_grp_tbl.
+    const int N = n_expert_used * ncols;
+    auto load_key = [&](int idx) -> uint32_t {
+        if (idx < N) {
+            const int tok  = idx / n_expert_used;
+            const int slot = idx - tok * n_expert_used;
+            const uint32_t exp = (uint32_t) ids[(int64_t) tok * n_experts + slot];
+            return (exp << 12) | (uint32_t) ((tok << 6) | slot);
+        }
+        return 0xFFFFFFFFu;
+    };
+    uint32_t k0 = load_key(lane);
+    uint32_t k1 = load_key(lane + 32);
+    // Sort k0 ascending and k1 descending via 15 warp-shuffle stages to form a 64-element bitonic sequence.
+#pragma unroll
+    for (int kk = 2; kk <= 32; kk <<= 1) {
+        const bool asc0 = (lane & kk) == 0;
+        const bool asc1 = !asc0;
+#pragma unroll
+        for (int jj = kk >> 1; jj > 0; jj >>= 1) {
+            const uint32_t o0 = __shfl_xor_sync(0xffffffffu, k0, jj);
+            const uint32_t o1 = __shfl_xor_sync(0xffffffffu, k1, jj);
+            const bool lo_lane = (lane & jj) == 0;
+            k0 = (asc0 == lo_lane) ? (k0 < o0 ? k0 : o0) : (k0 > o0 ? k0 : o0);
+            k1 = (asc1 == lo_lane) ? (k1 < o1 ? k1 : o1) : (k1 > o1 ? k1 : o1);
+        }
+    }
+    if (N > 32) {
+        const uint32_t lo = k0 < k1 ? k0 : k1;
+        const uint32_t hi = k0 < k1 ? k1 : k0;
+        k0 = lo;
+        k1 = hi;
+#pragma unroll
+        for (int jj = 16; jj > 0; jj >>= 1) {
+            const uint32_t o0 = __shfl_xor_sync(0xffffffffu, k0, jj);
+            const uint32_t o1 = __shfl_xor_sync(0xffffffffu, k1, jj);
+            const bool take_min = (lane & jj) == 0;
+            k0 = take_min ? (k0 < o0 ? k0 : o0) : (k0 > o0 ? k0 : o0);
+            k1 = take_min ? (k1 < o1 ? k1 : o1) : (k1 > o1 ? k1 : o1);
+        }
+    }
+
+    const int32_t  e0 = (int32_t) (k0 >> 12);
+    const uint32_t t0 = k0 & 0xFFFu;
+    const int32_t  e1 = (int32_t) (k1 >> 12);
+    const uint32_t t1 = k1 & 0xFFFu;
+
+    if (lane < N) {
+        out_grp_tbl->pair_tok[lane]  = (int32_t) (t0 >> 6);
+        out_grp_tbl->pair_slot[lane] = (int32_t) (t0 & 0x3Fu);
+    }
+    if (lane + 32 < N) {
+        out_grp_tbl->pair_tok[lane + 32]  = (int32_t) (t1 >> 6);
+        out_grp_tbl->pair_slot[lane + 32] = (int32_t) (t1 & 0x3Fu);
+    }
+
+    const int32_t prev_e0 = __shfl_up_sync(0xffffffffu, e0, 1);
+    const int32_t e0_31   = __shfl_sync(0xffffffffu, e0, 31);
+    const int32_t shfl_e1 = __shfl_up_sync(0xffffffffu, e1, 1);
+    const int32_t prev_e1 = (lane == 0) ? e0_31 : shfl_e1;
+    const bool h0 = (lane < N)      && (lane == 0 || e0 != prev_e0);
+    const bool h1 = (lane + 32 < N) && (e1 != prev_e1);
+    const uint32_t head_lo = __ballot_sync(0xffffffffu, h0);
+    const uint32_t head_hi = __ballot_sync(0xffffffffu, h1);
+    const int n_lo = __popc(head_lo);
+    const int n_hi = __popc(head_hi);
+    if (h0) {
+        const int g = __popc(head_lo & ((1u << lane) - 1u));
+        out_grp_tbl->expert_id[g] = e0;
+        out_grp_tbl->group_off[g] = lane;
+    }
+    if (h1) {
+        const int g = n_lo + __popc(head_hi & ((1u << lane) - 1u));
+        out_grp_tbl->expert_id[g] = e1;
+        out_grp_tbl->group_off[g] = lane + 32;
+    }
+    if (lane == 0) {
+        const int ng = n_lo + n_hi;
+        out_grp_tbl->group_off[ng] = N;
+        out_grp_tbl->n_groups = ng;
+    }
 }
 
 // Fused multi-token router GEMV + top-k (5 <= ncols <= 8): 1 CTA per expert (8 warps split K),
@@ -1629,7 +2114,8 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
     const size_t ids_bytes     = (size_t) n_rows * (size_t) n_expert * sizeof(int32_t);
     const bool   alias_free    = ranges_disjoint(logits, logits_bytes, weights, weights_bytes) &&
                                  ranges_disjoint(logits, logits_bytes, ids, ids_bytes);
-    const int    rows_per_block = (alias_free && n_rows <= 82)
+    const int    nsm_1row      = std::max(82, ggml_cuda_info().devices[ctx.device].nsm);
+    const int    rows_per_block = (alias_free && n_rows <= nsm_1row)
         ? 1
         : std::min(n_rows, TOPK_MOE_ROWS_PER_BLOCK);
     dim3         grid_dims((n_rows + rows_per_block - 1) / rows_per_block, 1, 1);
@@ -1822,6 +2308,9 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
     const int64_t       s_w    = w_override ? w->ne[0] : (w->nb[1] / sizeof(T));
     const int64_t       s_x    = x->nb[1] / sizeof(float);
     const bool          static_w = (w_override != nullptr) || ggml_cuda_tensor_is_immutable_weights(w);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    ggml_cuda_moe_group_table_invalidate(ctx, ids, (size_t) n_experts * (size_t) x->ne[1] * sizeof(int32_t));
+#endif
     if (x->ne[1] == 1) {
         unsigned int * ticket_counter = ggml_cuda_ticket_counter(ctx, GGML_CUDA_TICKET_ROUTER_TOPK_MOE);
         if constexpr (std::is_same_v<T, nv_bfloat16>) {
@@ -1837,17 +2326,27 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
                 const int router_cfg = router_cfg_env >= 0 ? router_cfg_env
                     : (cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_BLACKWELL ? 1 : 0);
                 if (router_cfg == 1 && (n_experts % 4) == 0) {
+                    block_q8_1 * out_q8_swiz = nullptr;
+                    if constexpr (n_experts == 256) {
+                        const int64_t ne10_pad = GGML_PAD(x->ne[0], MATRIX_ROW_PADDING);
+                        const size_t  q8_bytes = (size_t) ne10_pad * sizeof(block_q8_1) / QK8_1;
+                        if (x->ne[0] == 2048 && ne10_pad == 2048 && x->ne[1] == 1 && x->ne[2] == 1 && x->ne[3] == 1 &&
+                                ggml_is_contiguous(x) && x->buffer != nullptr && ggml_cuda_q8_cacheable(ctx, q8_bytes)) {
+                            out_q8_swiz = reinterpret_cast<block_q8_1 *>(
+                                ggml_cuda_q8_cache_claim(ctx, x, GGML_TYPE_IQ4_XS, q8_bytes, ne10_pad));
+                        }
+                    }
                     const dim3 grid(n_experts / 4, 1, 1);
                     const dim3 block(WARP_SIZE, 8, 1);
                     const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
                     if (bias) {
                         ggml_cuda_kernel_launch((router_gemv_t1_topk_bf16_rn<n_experts, true, 4>), params,
                             w_data, (const float *) x->data, (float *) mm->data, weights, ids, bias, ticket_counter,
-                            (int) w->ne[0], s_w, n_expert_used, clamp_val, scale_val, config);
+                            (int) w->ne[0], s_w, n_expert_used, clamp_val, scale_val, config, out_q8_swiz);
                     } else {
                         ggml_cuda_kernel_launch((router_gemv_t1_topk_bf16_rn<n_experts, false, 4>), params,
                             w_data, (const float *) x->data, (float *) mm->data, weights, ids, bias, ticket_counter,
-                            (int) w->ne[0], s_w, n_expert_used, clamp_val, scale_val, config);
+                            (int) w->ne[0], s_w, n_expert_used, clamp_val, scale_val, config, out_q8_swiz);
                     }
                     return;
                 }
@@ -1896,6 +2395,52 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         const int cc = ggml_cuda_info().devices[ctx.device].cc;
         if (cc >= GGML_CUDA_CC_AMPERE && cc < 890 &&
+                n_experts == 256 && x->ne[1] >= 2 && x->ne[1] <= 4 && piggy_x_f16 == nullptr &&
+                w->ne[0] == 2048 && ((uintptr_t) w_data % 16) == 0 && (s_w % 8) == 0 &&
+                ((uintptr_t) x->data % 16) == 0 && (s_x % 4) == 0) {
+            const int nt = (int) x->ne[1];
+            block_q8_1 * out_q8_swiz = nullptr;
+            const int64_t ne10_pad = GGML_PAD(x->ne[0], MATRIX_ROW_PADDING);
+            const size_t  q8_bytes = (size_t) nt * ne10_pad * sizeof(block_q8_1) / QK8_1;
+            if (ne10_pad == 2048 && x->ne[2] == 1 && x->ne[3] == 1 &&
+                    ggml_is_contiguous(x) && x->buffer != nullptr && ggml_cuda_q8_cacheable(ctx, q8_bytes)) {
+                out_q8_swiz = reinterpret_cast<block_q8_1 *>(
+                    ggml_cuda_q8_cache_claim(ctx, x, GGML_TYPE_IQ4_XS, q8_bytes, ne10_pad));
+            }
+            const size_t ids_bytes = (size_t) n_experts * (size_t) nt * sizeof(int32_t);
+            moe_group_table * out_grp_tbl = (n_expert_used * nt <= 64)
+                ? ggml_cuda_moe_group_table_claim(ctx, ids, ids_bytes, n_expert_used, nt)
+                : nullptr;
+            unsigned int * ticket_counter = ggml_cuda_ticket_counter(ctx, GGML_CUDA_TICKET_ROUTER_TOPK_MOE);
+            const dim3 grid(n_experts / 4, 1, 1);
+            const dim3 block(WARP_SIZE, 8, 1);
+            const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
+            auto launch_rn = [&](auto has_bias_tag) {
+                constexpr bool HB = decltype(has_bias_tag)::value;
+                switch (nt) {
+                    case 2:
+                        ggml_cuda_kernel_launch((router_gemv_multi_topk_bf16_rn<n_experts, HB, 4, 2>), params,
+                            w_data, (const float *) x->data, (float *) mm->data, weights, ids, bias, ticket_counter,
+                            (int) w->ne[0], s_w, s_x, n_expert_used, clamp_val, scale_val, config, out_q8_swiz, out_grp_tbl);
+                        break;
+                    case 3:
+                        ggml_cuda_kernel_launch((router_gemv_multi_topk_bf16_rn<n_experts, HB, 4, 3>), params,
+                            w_data, (const float *) x->data, (float *) mm->data, weights, ids, bias, ticket_counter,
+                            (int) w->ne[0], s_w, s_x, n_expert_used, clamp_val, scale_val, config, out_q8_swiz, out_grp_tbl);
+                        break;
+                    case 4:
+                        ggml_cuda_kernel_launch((router_gemv_multi_topk_bf16_rn<n_experts, HB, 4, 4>), params,
+                            w_data, (const float *) x->data, (float *) mm->data, weights, ids, bias, ticket_counter,
+                            (int) w->ne[0], s_w, s_x, n_expert_used, clamp_val, scale_val, config, out_q8_swiz, out_grp_tbl);
+                        break;
+                    default: GGML_ABORT("unsupported token count");
+                }
+            };
+            if (bias) { launch_rn(std::true_type{}); }
+            else      { launch_rn(std::false_type{}); }
+            return;
+        }
+        if (ampere_mma_available(cc) && cc < 890 &&
                 x->ne[1] >= 2 && x->ne[1] <= 8 && (n_experts % 16) == 0 && n_experts >= 128 &&
                 w->ne[0] >= 512 && (w->ne[0] % 512) == 0 &&
                 ((uintptr_t) w_data % 16) == 0 && (s_w % 8) == 0 &&
@@ -1952,6 +2497,22 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
         if (x->ne[1] >= 2 && x->ne[1] <= 8 && (n_experts % 2) == 0 && n_experts >= 128 &&
                 (w->ne[0] % 8) == 0 && ((uintptr_t) w_data % 16) == 0 &&
                 (s_w % 8) == 0 && ((uintptr_t) x->data % 16) == 0 && (s_x % 4) == 0) {
+            const int nt = (int) x->ne[1];
+            block_q8_1 * out_q8_swiz = nullptr;
+            moe_group_table * out_grp_tbl = nullptr;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            const int64_t ne10_pad = GGML_PAD(x->ne[0], MATRIX_ROW_PADDING);
+            const size_t  q8_bytes = (size_t) nt * ne10_pad * sizeof(block_q8_1) / QK8_1;
+            if (n_experts >= 128 && w->ne[0] == 2048 && ne10_pad == 2048 && x->ne[2] == 1 && x->ne[3] == 1 &&
+                    ggml_is_contiguous(x) && x->buffer != nullptr && ggml_cuda_q8_cacheable(ctx, q8_bytes)) {
+                out_q8_swiz = reinterpret_cast<block_q8_1 *>(
+                    ggml_cuda_q8_cache_claim(ctx, x, GGML_TYPE_IQ4_XS, q8_bytes, ne10_pad));
+            }
+            const size_t ids_bytes = (size_t) n_experts * (size_t) nt * sizeof(int32_t);
+            if (n_expert_used * nt <= 64) {
+                out_grp_tbl = ggml_cuda_moe_group_table_claim(ctx, ids, ids_bytes, n_expert_used, nt);
+            }
+#endif
             unsigned int * ticket_counter = ggml_cuda_ticket_counter(ctx, GGML_CUDA_TICKET_ROUTER_TOPK_MOE);
             const dim3 grid(n_experts / 2, 1, 1);
             const dim3 block(WARP_SIZE, 8, 1);
@@ -1959,28 +2520,35 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
             const auto launch_r2 = [&](auto kernel) {
                 ggml_cuda_kernel_launch(kernel, params, w_data, (const float *) x->data, (float *) mm->data,
                     weights, ids, bias, ticket_counter, (int) w->ne[0], s_w, s_x, n_expert_used, clamp_val,
-                    scale_val, config);
+                    scale_val, config, out_q8_swiz, out_grp_tbl);
             };
-            const auto launch_r2_ncols = [&](auto has_bias_tag, auto static_w_tag) {
+            const bool fast_top8 = (WARP_SIZE == 32 && n_experts == 256 && !bias && n_expert_used == 8 && config.with_norm &&
+                    !config.use_sigmoid && !config.use_sqrt_softplus && !config.delayed_softmax &&
+                    config.norm_bias == 0.0f && clamp_val <= 0.015625f);
+            const auto launch_r2_ncols = [&](auto has_bias_tag, auto static_w_tag, auto fast8_tag) {
                 constexpr bool has_bias = decltype(has_bias_tag)::value;
                 constexpr bool sw       = decltype(static_w_tag)::value;
+                constexpr bool f8       = decltype(fast8_tag)::value;
                 switch (x->ne[1]) {
-                    case 2: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 2, sw>); break;
-                    case 3: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 3, sw>); break;
-                    case 4: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 4, sw>); break;
-                    case 5: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 5, sw>); break;
-                    case 6: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 6, sw>); break;
-                    case 7: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 7, sw>); break;
-                    case 8: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 8, sw>); break;
+                    case 2: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 2, sw, f8>); break;
+                    case 3: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 3, sw, f8>); break;
+                    case 4: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 4, sw, f8>); break;
+                    case 5: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 5, sw, f8>); break;
+                    case 6: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 6, sw, f8>); break;
+                    case 7: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 7, sw, f8>); break;
+                    case 8: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 8, sw, f8>); break;
                     default: GGML_ABORT("unsupported token count");
                 }
             };
             if (bias) {
-                if (static_w) { launch_r2_ncols(std::true_type{}, std::true_type{}); }
-                else          { launch_r2_ncols(std::true_type{}, std::false_type{}); }
+                if (static_w) { launch_r2_ncols(std::true_type{}, std::true_type{}, std::false_type{}); }
+                else          { launch_r2_ncols(std::true_type{}, std::false_type{}, std::false_type{}); }
+            } else if (fast_top8) {
+                if (static_w) { launch_r2_ncols(std::false_type{}, std::true_type{}, std::true_type{}); }
+                else          { launch_r2_ncols(std::false_type{}, std::false_type{}, std::true_type{}); }
             } else {
-                if (static_w) { launch_r2_ncols(std::false_type{}, std::true_type{}); }
-                else          { launch_r2_ncols(std::false_type{}, std::false_type{}); }
+                if (static_w) { launch_r2_ncols(std::false_type{}, std::true_type{}, std::false_type{}); }
+                else          { launch_r2_ncols(std::false_type{}, std::false_type{}, std::false_type{}); }
             }
             return;
         }

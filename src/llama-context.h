@@ -378,6 +378,7 @@ struct llama_context {
     bool set_mtp_draft_chain(bool enable);
     void set_mtp_draft_chain_prob(bool need_prob);
     void mtp_draft_chain_seed(llama_token token, const float * h);
+    bool mtp_draft_chain_seed_from_carry(llama_seq_id seq_id, llama_token token);
     void mtp_draft_chain_record(int32_t i);
     const llama_token * mtp_draft_chain_tokens(const float ** probs);
     void set_causal_attn(bool value);
@@ -704,6 +705,10 @@ private:
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
+    // reusable pinned host staging buffer for batched async state checkpoint I/O
+    ggml_backend_buffer_ptr    state_io_stage_buf;
+    ggml_backend_buffer_type_t state_io_stage_buft = nullptr;
+
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
 
@@ -770,7 +775,7 @@ public:
     void set_dflash_block_size(int n);
     void set_dflash_n_emit(int n);
     void set_dflash_argmax(bool enable);
-    void set_dflash_target_argmax(int32_t k);
+    void set_dflash_target_argmax(int32_t k, bool ids_only = false);
     void set_dflash_target_mmq_batch(int32_t n_tokens);
     void set_dflash_fused_inject(bool enable);
 
@@ -789,6 +794,13 @@ public:
     bool    mtp_h_stage_init(llama_context * ctx_dft);
     int32_t mtp_h_stage_valid_n() const { return mtp_h_stage_valid_rows; }
     bool    set_mtp_h_feed(llama_context * src_ctx, const llama_mtp_h_override * overrides, int32_t n_overrides);
+    bool    mtp_carry_from_stage(llama_context * src_ctx, llama_seq_id seq_id, int32_t stage_row);
+    bool    mtp_carry_to_host(llama_seq_id seq_id, float * dst);
+    bool    mtp_preload_h_feed(llama_context * src_ctx, llama_seq_id seq_id, const float * host_row0,
+                               int32_t stage_row0, int32_t n_stage_rows);
+    void    set_mtp_h_feed_preloaded(bool enable);
+    bool    mtp_carry_from_feed(llama_seq_id seq_id, int32_t feed_row);
+    bool    mtp_feed_row_to_host(int32_t feed_row, float * dst);
     // staged injection (this ctx = drafter): bind the target's stage + set rows
     void set_dflash_inject_stage(ggml_tensor * stage);
     void set_dflash_inject_rows(const int32_t * rows, int32_t n);
@@ -857,6 +869,12 @@ public:
     // fork data members
     std::vector<int32_t> logits_argmax_buf;
     std::vector<float>   logits_argmax_prob_buf;
+    ggml_backend_buffer_ptr logits_argmax_pinned_buf;
+    int32_t * logits_argmax_pinned         = nullptr;
+    size_t    logits_argmax_pinned_cap     = 0;
+    size_t    logits_argmax_pinned_count   = 0;
+    bool      logits_argmax_pinned_pending = false;
+    void      flush_logits_argmax_pinned();
     int32_t logits_argmax_count = 0;
     int32_t logits_argmax_k = 1;
     // whether the last argmax/top-K tail ran on a GPU backend (only the GPU kernels
@@ -940,26 +958,33 @@ public:
     ggml_tensor *              mtp_chain_e       = nullptr;
     ggml_tensor *              mtp_chain_embd    = nullptr;
     bool                       mtp_chain_need_prob = true;
-    static constexpr int32_t   mtp_chain_hist_max = 64; // history: tokens, then as many probs
+    static constexpr int32_t   mtp_chain_hist_max  = 64; // history: tokens, then as many probs
+    static constexpr int32_t   mtp_chain_seed_ring = 16; // pinned seed token slots to avoid H2D overwrite races
+    uint32_t                   mtp_chain_seed_slot = 0;
 
     // MTP device-resident t_h_nextn staging (target ctx) + device-resident D2D feed (draft ctx)
     ggml_context_ptr           mtp_h_stage_ctx;
     ggml_backend_buffer_ptr    mtp_h_stage_buf;
-    ggml_tensor *              mtp_h_stage             = nullptr; // F32 [n_embd_out, n_batch]
-    ggml_backend_t             mtp_h_stage_backend     = nullptr;
-    int32_t                    mtp_h_stage_valid_rows  = 0;
-    bool                       mtp_h_stage_host_synced = true;
+    ggml_tensor *              mtp_h_stage                 = nullptr; // F32 [n_embd_out, n_batch]
+    ggml_backend_t             mtp_h_stage_backend         = nullptr;
+    ggml_backend_event_t       mtp_h_stage_ready_event     = nullptr;
+    ggml_backend_event_t       mtp_h_stage_read_done_event = nullptr;
+    bool                       mtp_h_stage_read_done_armed = false;
+    int32_t                    mtp_h_stage_valid_rows      = 0;
+    bool                       mtp_h_stage_host_synced     = true;
     void                       ensure_embd_nextn_host(int32_t n_rows_override = -1);
 
     ggml_context_ptr           mtp_h_feed_ctx;
     ggml_backend_buffer_ptr    mtp_h_feed_buf_owner;
     ggml_tensor *              mtp_h_feed_buf          = nullptr; // F32 [n_embd_out, n_ubatch] on CUDA
+    ggml_tensor *              mtp_carry_buf           = nullptr; // F32 [n_embd_out, n_seq_max] on CUDA
     ggml_backend_t             mtp_h_feed_backend      = nullptr;
     ggml_backend_event_t       mtp_h_feed_done_event   = nullptr;
     bool                       ensure_mtp_h_feed_buf(ggml_backend_dev_t dev);
 
     struct mtp_h_feed_state {
-        llama_context *                   src_ctx = nullptr;
+        llama_context *                   src_ctx   = nullptr;
+        bool                              preloaded = false;
         std::vector<llama_mtp_h_override> overrides;
     } mtp_h_feed;
 
