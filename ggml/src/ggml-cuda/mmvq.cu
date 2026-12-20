@@ -3169,14 +3169,19 @@ bool ggml_cuda_q8_cacheable(const ggml_backend_cuda_context & ctx, size_t q8_byt
 }
 
 bool ggml_cuda_q8_cacheable_read(const ggml_backend_cuda_context & ctx, size_t q8_bytes) {
+#if defined(GGML_USE_HIP)
+    return ggml_cuda_q8_cacheable(ctx, q8_bytes);
+#else
     static const bool q8_cache_disabled = getenv("GGML_CUDA_Q8CACHE") != nullptr && atoi(getenv("GGML_CUDA_Q8CACHE")) == 0;
     // Aux stream 1 forked from stream 0 via aux_fork_ev may safely read (and pin) a stream-0 entry.
     return !q8_cache_disabled && q8_bytes <= (1u << 20) &&
         (ctx.curr_stream_no == 0 || (ctx.curr_stream_no == 1 && !ctx.has_concurrent_events));
+#endif
 }
 
 // The q8_1 layout depends on the weight type only through the IQ4_XS swizzle (quantize_row_q8_1_cuda), so the
-// cache keys on that layout, not on the type.
+// cache keys on that layout, not on the type. Fused writers of the unswizzled
+// layout must provide d * sum(q) even when the first consumer ignores the sum.
 static bool ggml_cuda_q8_cache_swizzle(ggml_type type_src0) {
     return type_src0 == GGML_TYPE_IQ4_XS;
 }
@@ -5917,11 +5922,12 @@ static __global__ __launch_bounds__(512, 2) void mul_mat_vec_q_iq4_xs_moe_gate_u
         if (w == 0) {
             const float val  = s_out[lane];
             const float amax = warp_reduce_max<32>(fabsf(val));
-            const float sum  = warp_reduce_sum<32>(val);
             const float d    = amax / 127.0f;
             const float inv  = amax > 0.0f ? 127.0f / amax : 0.0f;
             block_q8_1 * qb  = dst_q8 + (size_t) exp_slot * (nrows_x >> 5) + blockIdx.x;
-            qb->qs[lane] = (int8_t) __float2int_rn(val * inv);
+            const int8_t q   = (int8_t) __float2int_rn(val * inv);
+            const float sum  = d * warp_reduce_sum<32>(int(q));
+            qb->qs[lane] = q;
             if (lane == 0) {
                 qb->ds = make_half2(__float2half(d), __float2half(sum));
             }
@@ -10590,7 +10596,7 @@ static __global__ __launch_bounds__(256, 1) void shexp_gate_scale_t1_kernel(
         const float * __restrict__ shgate_x,
         float * __restrict__ shexp_out,
         const int ncols) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     const int tok  = blockIdx.x;
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
@@ -10620,7 +10626,7 @@ static __global__ __launch_bounds__(256, 1) void shexp_gate_scale_t1_kernel(
     const float sg = 1.0f / (1.0f + expf(-total));
 
     ggml_cuda_pdl_sync();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+#if defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
     asm("" : "+l"(shexp_out));
 #endif
     const int ncols4 = ncols >> 2;

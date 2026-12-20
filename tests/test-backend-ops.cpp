@@ -7713,6 +7713,68 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// Codes equal to the zero point must contribute zero even if quantization
+// changes the activation sum. On odd rows, keep a nonzero first weight in
+// each group so the reference has nonzero energy for NMSE.
+struct test_mul_mat_q8_correction : public test_mul_mat {
+    test_mul_mat_q8_correction(ggml_type type, int64_t batch) :
+        test_mul_mat(type, GGML_TYPE_F32, 16, batch, 256, {1, 1}, {1, 1}) {}
+
+    std::string vars() override { return test_mul_mat::vars() + ",zero_point=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_Q4_A32) {
+                std::vector<block_q4_a32> blocks(ggml_nelements(t) / QK4_A32);
+                for (size_t i = 0; i < blocks.size(); ++i) {
+                    auto & b = blocks[i];
+                    const bool odd = (i / (k / QK4_A32)) % 2;
+                    memset(b.z, 0xb3, sizeof(b.z));
+                    for (int g = 0; g < QK4_A32 / QG4_A32; ++g) {
+                        b.d[g] = ggml_fp32_to_bf16(1.0f / 16).bits;
+                        uint8_t * qs = b.qs + g*(QG4_A32/2);
+                        memset(qs, g % 2 ? 0xbb : 0x33, QG4_A32/2);
+                        qs[0] += odd;
+                    }
+                }
+                ggml_backend_tensor_set(t, blocks.data(), 0, ggml_nbytes(t));
+            } else if (t->type == GGML_TYPE_Q4_K) {
+                std::vector<block_q4_K> blocks(ggml_nelements(t) / QK_K);
+                for (size_t i = 0; i < blocks.size(); ++i) {
+                    auto & b = blocks[i];
+                    b.d = b.dmin = ggml_fp32_to_fp16(1.0f / 16);
+                    // Each group has scale 1 and minimum 8, so code 8 is zero.
+                    memset(b.scales, 1, 4);
+                    memset(b.scales + 4, 8, 4);
+                    memset(b.scales + 8, 0x81, 4);
+                    memset(b.qs, 0x88, sizeof(b.qs));
+                    for (int g = 0; g < 4; ++g) {
+                        b.qs[32*g] += i % 2 ? 0x11 : 0;
+                    }
+                }
+                ggml_backend_tensor_set(t, blocks.data(), 0, ggml_nbytes(t));
+            } else if (t->type == GGML_TYPE_Q4_0) {
+                std::vector<block_q4_0> blocks(ggml_nelements(t) / QK4_0);
+                for (size_t i = 0; i < blocks.size(); ++i) {
+                    auto & b = blocks[i];
+                    b.d = ggml_fp32_to_fp16(1.0f / 16);
+                    memset(b.qs, 0x88, sizeof(b.qs));
+                    b.qs[0] += (i / (k / QK4_0)) % 2;
+                }
+                ggml_backend_tensor_set(t, blocks.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "b") == 0) {
+                std::vector<float> x(ggml_nelements(t), 0.25f);
+                for (size_t i = 0; i < x.size(); i += QG4_A32) {
+                    x[i] = 127.0f; // Q8 step = 1, the other 31 values round to zero
+                }
+                ggml_backend_tensor_set(t, x.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // Real weight buffers are required for the SM86 hybrid prefill dispatch.
 struct test_mul_mat_q4_a32_prefill : public test_mul_mat {
     test_mul_mat_q4_a32_prefill(int64_t batch, int64_t width) :
@@ -11998,6 +12060,45 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+// Q and K have disjoint support. Attention must be uniform even when Q8
+// rounding changes the query sum. V alternates between -1 and 2 so that
+// the reference output has nonzero energy for NMSE.
+struct test_flash_attn_query_sum : test_flash_attn_ext {
+    test_flash_attn_query_sum() :
+        test_flash_attn_ext(128, 128, 1, {1, 1}, 1024, 1, false, false, 0, 0,
+                            GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, false) {}
+
+    std::string vars() override { return test_flash_attn_ext::vars() + ",query_sum=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "q") == 0) {
+                std::vector<float> x(hsk, 0.003f);
+                for (int i = 0; i < hsk; i += QK4_0) {
+                    x[i] = 1;
+                    x[i+1] = 0;
+                }
+                ggml_backend_tensor_set(t, x.data(), 0, ggml_nbytes(t));
+            } else if (t->type == GGML_TYPE_Q4_0) {
+                std::vector<block_q4_0> blocks(ggml_nelements(t) / QK4_0);
+                const bool key = strcmp(t->name, "k") == 0;
+                for (size_t i = 0; i < blocks.size(); ++i) {
+                    auto & b = blocks[i];
+                    const bool odd = (i / (hsk / QK4_0)) % 2;
+                    b.d = ggml_fp32_to_fp16(key ? (odd ? 1.f : -1.f) : (odd ? 0.125f : -0.25f));
+                    memset(b.qs, key ? 0x88 : 0, sizeof(b.qs));
+                    if (key) {
+                        b.qs[1] = 0x80;
+                    }
+                }
+                ggml_backend_tensor_set(t, blocks.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // Selected KV attention must preserve ordered/duplicate indices and observed
 // intermediates. Whole-graph execution lets backend fusion run.
 struct test_selected_flash_attn : public test_case {
@@ -14598,6 +14699,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_bnb4(GGML_TYPE_BNB_NF4, true));
     test_cases.emplace_back(new test_mul_mat_gptq_ao());
 
+    for (int64_t batch : { 1, 8 }) {
+        test_cases.emplace_back(new test_mul_mat_q8_correction(GGML_TYPE_Q4_A32, batch));
+        test_cases.emplace_back(new test_mul_mat_q8_correction(GGML_TYPE_Q4_0, batch));
+    }
+    test_cases.emplace_back(new test_mul_mat_q8_correction(GGML_TYPE_Q4_K, 1));
+    test_cases.emplace_back(new test_mul_mat_q8_correction(GGML_TYPE_Q4_K, 128));
+
     // Source-faithful packed integer formats: n <= 8 exercises native MMVQ,
     // while n == 9 exercises the generic dequantize + cuBLAS fallback.
     for (ggml_type type_a : { GGML_TYPE_Q4_A32, GGML_TYPE_Q8_0_G128 }) {
@@ -15664,6 +15772,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {11, 22, 33, 44}, 0, 2, 0, 4, 0, 6, 0, 8, tfrm, circular));
         }
     }
+
+    test_cases.emplace_back(new test_flash_attn_query_sum());
 
     // prefill-shaped cases with long KV (nb >= 32, kv >= 1024): covers the
     // XMX/GEMM-accelerated SYCL FA path which only activates for these shapes.
