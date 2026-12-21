@@ -9817,7 +9817,8 @@ private:
         // vocabulary-trimmed copy. This runs before fit/placement so the first
         // launch also accounts the smaller LM head. The source GGUF is immutable;
         // unsupported inputs and conversion failures retain the original path.
-        if (params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP) &&
+        if ((params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP) ||
+             params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE)) &&
             params_base.speculative.has_dft()) {
             if (params_base.speculative.draft.mtp_vocab_size > 0) {
                 SRV_INF("[spec] checking Qwen MTP vocabulary-trim cache (requested vocab=%u)\n",
@@ -10459,7 +10460,8 @@ private:
 
             // MTP sidecars that borrow the target's LM head have no on-disk
             // derivative; trim the head in memory to the same balanced map.
-            if (params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP) &&
+            if ((params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP) ||
+                 params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE)) &&
                 params_base.speculative.draft.mtp_vocab_size > 0) {
                 std::vector<int32_t> ids;
                 std::string reason;
@@ -10737,8 +10739,11 @@ private:
                 if (ctx_mtp == nullptr) {
                     SRV_WRN("%s", "target model has no native MTP layers, disabling draft-mtp\n");
                     auto & types = params_base.speculative.types;
-                    types.erase(std::remove(types.begin(), types.end(),
-                                            COMMON_SPECULATIVE_TYPE_DRAFT_MTP), types.end());
+                    types.erase(std::remove_if(types.begin(), types.end(),
+                                               [](common_speculative_type t) {
+                                                   return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+                                                          t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+                                               }), types.end());
                 } else {
                     params_base.speculative.draft.ctx_mtp = ctx_mtp.get();
                 }
@@ -22824,11 +22829,10 @@ private:
             is_shared_block_diffusion_type(spec_type) ||
             spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
             spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
-        // Enable GPU-side top-K/argmax shortcut for:
+        // Enable GPU-side top-K/argmax shortcut whenever a single active slot owns the entire batch:
         //  (1) speculative verify batches (including TP=N vocab-sharded logits via distributed raw-value top-K), and
         //  (2) single-slot plain greedy decode (eliminates full-vocab D2H memcpy + CPU argmax scan).
-        if (params_base.n_parallel == 1 &&
-            params_base.slot_save_path.empty() &&
+        if (params_base.slot_save_path.empty() &&
             (!params_base.vbr_prompt_cache || batch.size() <= (int32_t) llama_n_ubatch(ctx_tgt)) &&
             !params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_RECYCLE)) {
             if (spec_type_target_argmax) {
