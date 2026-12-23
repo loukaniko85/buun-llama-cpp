@@ -63,11 +63,38 @@ bool ggml_cuda_mul_mat_exl3_mul_in(ggml_backend_cuda_context & ctx,
 // Caller validates graph dependencies and memory ranges; false retains ordinary execution.
 bool ggml_cuda_exl3_bundle(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b);
 
-// Batch up to EXL3_MULTI_MAX (6) single-token same-type dense EXL3 projections (allowing distinct src[1]
-// inputs) into one launch, optionally applying sigmoid to the last projection into sigmoid_dst.
+// Parameters for fusing a trailing NemoChonk 3-stream hyper-connection write + 1 or 2 read+RMS
+// directly into a single-token EXL3 narrow128 GEMV epilogue (and optional ADD of 2 projections in mix56).
+struct ggml_cuda_exl3_nc_hc3_params {
+    const ggml_tensor * mix         = nullptr;
+    const ggml_tensor * w_write     = nullptr;
+    const ggml_tensor * streams_in  = nullptr;
+    ggml_tensor       * streams_out = nullptr; // nullptr if streams dead after read
+    const ggml_tensor * r_w         = nullptr;
+    const ggml_tensor * norm_w      = nullptr;
+    ggml_tensor       * read_dst    = nullptr;
+    const ggml_tensor * r_w2        = nullptr; // nullptr if single read
+    const ggml_tensor * norm_w2     = nullptr;
+    ggml_tensor       * read_dst2   = nullptr;
+    float               eps         = 0.0f;
+    float               eps2        = 0.0f;
+    bool                add_two     = false;
+};
+
+// Batch up to EXL3_MULTI_MAX (6) single-token dense EXL3 projections (allowing distinct src[1]
+// inputs, mixed K=5/6 bit widths, heterogeneous K on the mix56 path, optional per-slot relu_clamp^2
+// input activation via in_override/relu_clamp, optional trailing sigmoid on the last projection,
+// and optional fused NemoChonk HC3 write+read+RMS epilogue on the mix56 path).
 constexpr int GGML_CUDA_EXL3_MULTI_MAX = 6;
 bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
-        ggml_tensor * sigmoid_dst = nullptr);
+        ggml_tensor * sigmoid_dst = nullptr,
+        const ggml_tensor * const * in_override = nullptr,
+        const float * relu_clamp = nullptr,
+        const ggml_cuda_exl3_nc_hc3_params * hc3 = nullptr);
+
+// Fuse single-token EXL3 K=4/5/6 MUL_MAT with a trailing NemoChonk 3-stream HC3 write + 1/2 read+RMS.
+bool ggml_cuda_exl3_mul_mat_nc_hc3(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
+        const ggml_cuda_exl3_nc_hc3_params & hc3);
 
 // Fuse single-token EXL3 K=5/6 MUL_MAT with a trailing identity-comb DSV4_HC_POST (4-stream residual update).
 // Supports in-place hc_dst == hc_res. Returns false (nothing launched) when unsupported.
@@ -107,6 +134,12 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     const ggml_tensor * sh_gate_w = nullptr, bool sh_gate_round_x_bf16 = false,
     const ggml_tensor * hc_res = nullptr, const ggml_tensor * hc_inj = nullptr, float hc_inj_scale = 0.0f);
 
+// Non-gated T == 1 mul1 EXL3/EXL3_MIX MoE layer in 2 launches: up MUL_MAT_ID -> [tanh clamp] -> relu -> sqr
+// -> down MUL_MAT_ID -> router-weighted expert sum [-> RMSNorm * routed_norm_w] into dst [k, 1].
+bool ggml_cuda_exl3_moe_fused_relu_sqr(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
+    const ggml_tensor * down, float limit, const ggml_tensor * weights, ggml_tensor * dst, bool dst_aliases_src,
+    const ggml_tensor * routed_norm_w = nullptr, float routed_norm_eps = 0.0f);
+
 // CPU MoE-cache bridge: dot products of packed weights and pre-transformed
 // F16-rounded F32 activations. The caller owns both Hadamard transforms.
 void ggml_cuda_exl3_cache_mmv(const void * weights, ggml_type type,
@@ -116,3 +149,19 @@ void ggml_cuda_exl3_cache_mmv(const void * weights, ggml_type type,
 
 // Dequantize the whole tensor to F16 rows W[n][k] (row n contiguous over k); rows [n0, n1).
 void ggml_cuda_exl3_reconstruct_rows(const ggml_tensor * src0, int64_t n0, int64_t n1, half * dst, cudaStream_t stream);
+
+// Extract & un-Hadamard selected rows of an EXL3 weight tensor [k, n] (with svh [n] and suh [k])
+// directly into a compact GGML_TYPE_Q8_0 or GGML_TYPE_Q4_0 device buffer (used by MTP draft vocab).
+extern "C" bool ggml_cuda_exl3_extract_rows_v2(
+    const void    * src_exl3,
+    int             src_type,
+    const void    * svh,
+    const void    * suh,
+    int64_t         k,
+    int64_t         n,
+    const int32_t * h_src_rows,
+    const int32_t * h_dst_rows,
+    int64_t         n_upd,
+    void          * dst,
+    int             dst_type,
+    int64_t         dst_rows);

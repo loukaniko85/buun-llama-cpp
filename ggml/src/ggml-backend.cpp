@@ -1053,6 +1053,11 @@ void ggml_backend_multi_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml
 // creates a copy of the tensor with the same memory layout
 static struct ggml_tensor * ggml_dup_tensor_layout(struct ggml_context * ctx, const struct ggml_tensor * tensor) {
     struct ggml_tensor * dup = ggml_dup_tensor(ctx, tensor);
+    if (ggml_type_is_fitq(tensor->type)) {
+        // The 1D blob shape describes storage; CUDA uses k, n and slice count
+        // from the weight's metadata, including on scheduler staging copies.
+        memcpy(dup->op_params, tensor->op_params, 3 * sizeof(tensor->op_params[0]));
+    }
     for (int i = 0; i < GGML_MAX_DIMS; i++) {
         dup->nb[i] = tensor->nb[i];
     }
@@ -1996,7 +2001,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             if (node->op == GGML_OP_MUL_MAT_ID && node->src[2]->ne[1] >= 2048) {
                 for (int j = 0; j < split->n_inputs; ++j) {
                     auto * source = split->inputs[j];
-                    if (node->src[0] == tensor_copy(source, split->backend_id, sched->cur_copy) &&
+                    if (!ggml_type_is_exl3_mixed(source->type) && !ggml_type_is_fitq(source->type) &&
+                            node->src[0] == tensor_copy(source, split->backend_id, sched->cur_copy) &&
                             ggml_moe_cache.prefetch_supported(sched->backends[split->backend_id], source)) {
                         split->prefetch_input = j;
                         break;
@@ -2586,8 +2592,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_tensor_copy(input, input_cpy);
             } else {
                 // when offloading MoE weights, we can reduce the amount of data copied by copying only the experts that are used
-                ggml_tensor * node = split->graph.nodes[0];
-                const bool expert_copy = split->graph.n_nodes > 0 &&
+                ggml_tensor * node = split->graph.n_nodes ? split->graph.nodes[0] : nullptr;
+                const bool expert_copy = node &&
+                    !ggml_type_is_fitq(input->type) && // variable slice offsets: copy the complete FITQ blob
                     ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                     ggml_backend_buffer_is_host(input->buffer) && (
                     (node->src[0] == input_cpy && node->op == GGML_OP_MUL_MAT_ID)
@@ -2620,10 +2627,30 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
 
                 if (expert_copy) {
-                    const int64_t n_expert   = node->op == GGML_OP_MUL_MAT_ID ? input->ne[2] : input->ne[1];
-                    const size_t expert_size = node->op == GGML_OP_MUL_MAT_ID ? input->nb[2] : input->nb[1];
+                    const bool exl3_mix = ggml_type_is_exl3_mixed(input->type);
+                    const ggml_exl3_mix_header * mix_hdr = nullptr;
+                    const uint64_t * mix_entries = nullptr;
+                    size_t mix_hdr_bytes = 0;
+                    size_t mix_total_bytes = 0;
+                    int64_t n_expert = 0;
+                    size_t expert_size = 0;
 
                     ggml_backend_synchronize(input_backend);
+
+                    if (exl3_mix) {
+                        mix_total_bytes = ggml_nbytes(input);
+                        GGML_ASSERT(mix_total_bytes >= sizeof(ggml_exl3_mix_header));
+                        mix_hdr = (const ggml_exl3_mix_header *) input->data;
+                        GGML_ASSERT(mix_hdr->magic == GGML_EXL3_MIX_MAGIC);
+                        n_expert = (int64_t) mix_hdr->n_expert;
+                        GGML_ASSERT(n_expert > 0 && n_expert <= INT32_MAX);
+                        mix_hdr_bytes = ggml_exl3_mix_header_bytes(mix_hdr->n_expert);
+                        GGML_ASSERT(mix_total_bytes >= mix_hdr_bytes);
+                        mix_entries = (const uint64_t *) ((const uint8_t *) input->data + sizeof(ggml_exl3_mix_header));
+                    } else {
+                        n_expert    = node->op == GGML_OP_MUL_MAT_ID ? input->ne[2] : input->ne[1];
+                        expert_size = node->op == GGML_OP_MUL_MAT_ID ? input->nb[2] : input->nb[1];
+                    }
 
                     // get the ids
                     ggml_tensor * ids_tensor = node->src[2];
@@ -2634,9 +2661,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     }
 
                     // if the ids tensor is also an input of the split, it may not have been copied yet to the split backend
+                    // (either at i > input_id, or any non-host input which is copied in pass 2 of the host-first loop)
                     // in that case, we use the original ids tensor
-                    for (int i = input_id + 1; i < split->n_inputs; i++) {
-                        if (ids_tensor == tensor_copy(split->inputs[i], split_backend_id, sched->cur_copy)) {
+                    for (int i = 0; i < split->n_inputs; i++) {
+                        if (i == input_id) {
+                            continue;
+                        }
+                        if (ids_tensor == tensor_copy(split->inputs[i], split_backend_id, sched->cur_copy) &&
+                                (i > input_id || !split->inputs_compute[i] ||
+                                 !ggml_backend_buffer_is_host(split->inputs[i]->buffer))) {
                             ids_tensor = split->inputs[i];
                             ids_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[i]);
                             break;
@@ -2647,7 +2680,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         return GGML_STATUS_FAILED;
                     }
 
-                    if (ggml_moe_cache.prefill_copy && ids_tensor->ne[1] > 16 &&
+                    if (!exl3_mix && ggml_moe_cache.prefill_copy && ids_tensor->ne[1] > 16 &&
                             ggml_moe_cache.prefill_copy(sched->moe_cache_session, split_backend,
                                 input, input_cpy, used_ids.data(), used_ids.size())) {
                         continue;
@@ -2655,6 +2688,22 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                     // group consecutive experts and copy them together
                     auto copy_experts = [&](int32_t first_id, int32_t last_id) {
+                        if (exl3_mix) {
+                            const size_t expert_offset = (size_t) (mix_entries[first_id] >> 8);
+                            const size_t expert_end = (last_id + 1 < n_expert)
+                                ? (size_t) (mix_entries[last_id + 1] >> 8)
+                                : mix_total_bytes;
+                            GGML_ASSERT(expert_offset >= mix_hdr_bytes && expert_end >= expert_offset && expert_end <= mix_total_bytes);
+                            const size_t expert_size_copy = expert_end - expert_offset;
+                            if (expert_size_copy > 0) {
+                                ggml_backend_tensor_set_async(split_backend,
+                                    input_cpy,
+                                    (const uint8_t *) input->data + expert_offset, expert_offset,
+                                    expert_size_copy);
+                            }
+                            return;
+                        }
+
                         const size_t expert_offset = first_id * expert_size;
                         const size_t expert_size_copy =  (last_id - first_id + 1) * expert_size;
                         const size_t padding = std::min<size_t>(expert_size, 512);
@@ -2672,8 +2721,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     while (id < n_expert && !ggml_bitset_get(used_ids.data(), id)) {
                         id++;
                     }
+                    if (exl3_mix) {
+                        // EXL3_MIX kernels read the header + per-expert offset table at byte 0 of the weight buffer
+                        ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, mix_hdr_bytes);
+                    }
                     if (id == n_expert) {
-                        // A zero-output token batch selects no experts to transfer.
+                        // Masked rows select no payload, but the blob metadata is still valid.
                         continue;
                     }
                     int32_t first_id = id;

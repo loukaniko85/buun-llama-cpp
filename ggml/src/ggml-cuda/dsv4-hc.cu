@@ -7198,10 +7198,22 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const uint4 * wi = w_inject ? (const uint4 *) w_inject->data : nullptr;
     const int64_t swi = w_inject ? w_inject->nb[1]/16 : 0;
 
-#define DSV4_HC_MIX_CASE(N) case N: dsv4_hc_mix_launch<N>(stream, (const float *) x->data, (const float *) w_norm->data, \
+    // The generic BF16 kernels handle up to eight tokens. The MMA fast path
+    // can be unavailable on older devices or for small supported geometries.
+    const float * chunk_x = (const float *) x->data;
+#define DSV4_HC_MIX_LAUNCH(N) dsv4_hc_mix_launch<N>(stream, chunk_x, (const float *) w_norm->data, \
         (const uint4 *) w_down->data, wi, (const uint4 *) w_up->data, lo.get(), rs.get(), mixed, inject, n_embd, r, \
-        w_inject ? hc : 0, w_down->nb[1]/16, swi, w_up->nb[1]/16, eps, scale); break;
-    switch (nt) {
+        w_inject ? hc : 0, w_down->nb[1]/16, swi, w_up->nb[1]/16, eps, scale)
+    int remaining = nt;
+    while (remaining > 8) {
+        DSV4_HC_MIX_LAUNCH(8);
+        chunk_x += 8 * hc * n_embd;
+        mixed += 8 * n_embd;
+        if (w_inject) inject += 8 * hc;
+        remaining -= 8;
+    }
+#define DSV4_HC_MIX_CASE(N) case N: DSV4_HC_MIX_LAUNCH(N); break;
+    switch (remaining) {
         DSV4_HC_MIX_CASE(1)
         DSV4_HC_MIX_CASE(2)
         DSV4_HC_MIX_CASE(3)
@@ -7213,6 +7225,7 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         default: GGML_ABORT("hc_mix: unsupported token count %d", nt);
     }
 #undef DSV4_HC_MIX_CASE
+#undef DSV4_HC_MIX_LAUNCH
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -7618,6 +7631,1361 @@ bool ggml_cuda_op_ple_gate_norm(
         (float *) dst_norm->data,
         (int) n_embd, (int) hc,
         eps_key, eps_conv, scale, clamp_min, clamp_max);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+namespace {
+
+constexpr int NC_HC_BLOCK = 512;
+constexpr int NC_HC_MAX_ITERS = 16; // supports n_embd <= 8192
+constexpr int NC_HC_V4_BLOCK = 256;
+constexpr int NC_HC_V4_MAX_ITERS = 8; // 256 * 8 * 4 = 8192
+
+template <int BLOCK>
+static __device__ __forceinline__ float nc_hc_block_reduce_sum(float val) {
+    val = warp_reduce_sum(val);
+    __shared__ float smem[BLOCK / WARP_SIZE];
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    if (lane == 0) {
+        smem[warp] = val;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float wv = (lane < (BLOCK / WARP_SIZE)) ? smem[lane] : 0.0f;
+        wv = warp_reduce_sum(wv);
+        if (lane == 0) {
+            smem[0] = wv;
+        }
+    }
+    __syncthreads();
+    return smem[0];
+}
+
+template <int BLOCK>
+static __device__ __forceinline__ float2 nc_hc_block_reduce_sum2(float v0, float v1) {
+    v0 = warp_reduce_sum(v0);
+    v1 = warp_reduce_sum(v1);
+    __shared__ float2 smem[BLOCK / WARP_SIZE];
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    if (lane == 0) {
+        smem[warp] = make_float2(v0, v1);
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float2 wv = (lane < (BLOCK / WARP_SIZE)) ? smem[lane] : make_float2(0.0f, 0.0f);
+        wv.x = warp_reduce_sum(wv.x);
+        wv.y = warp_reduce_sum(wv.y);
+        if (lane == 0) {
+            smem[0] = wv;
+        }
+    }
+    __syncthreads();
+    return smem[0];
+}
+
+__global__ __launch_bounds__(NC_HC_BLOCK, 2) void nemochonk_hc3_read_rms_kernel(
+        const float * __restrict__ w_read,
+        const float * streams,
+        const float * __restrict__ norm_w,
+        float * dst,
+        int n_embd,
+        float eps) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float w0 = w_read[0];
+    const float w1 = w_read[1];
+    const float w2 = w_read[2];
+
+    const float * s_base = streams + (size_t) t * n_embd * 3;
+    float * d_base = dst + (size_t) t * n_embd;
+
+    float vals[NC_HC_MAX_ITERS];
+    float sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < NC_HC_MAX_ITERS; ++k) {
+        const int c = tid + k * NC_HC_BLOCK;
+        if (c < n_embd) {
+            const float * sc = s_base + c * 3;
+            const float v = fmaf(w0, sc[0], fmaf(w1, sc[1], w2 * sc[2]));
+            vals[k] = v;
+            sq = fmaf(v, v, sq);
+        }
+    }
+    const float inv_rms = rsqrtf(nc_hc_block_reduce_sum<NC_HC_BLOCK>(sq) / (float) n_embd + eps);
+#pragma unroll
+    for (int k = 0; k < NC_HC_MAX_ITERS; ++k) {
+        const int c = tid + k * NC_HC_BLOCK;
+        if (c < n_embd) {
+            d_base[c] = vals[k] * inv_rms * norm_w[c];
+        }
+    }
+}
+
+__global__ __launch_bounds__(NC_HC_V4_BLOCK, 4) void nemochonk_hc3_read_rms_vec4_kernel(
+        const float * __restrict__ w_read,
+        const float * streams,
+        const float * __restrict__ norm_w,
+        float * dst,
+        int n_embd,
+        float eps) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int n_vec4 = n_embd >> 2;
+    const float w0 = w_read[0];
+    const float w1 = w_read[1];
+    const float w2 = w_read[2];
+
+    const float4 * s4 = reinterpret_cast<const float4 *>(streams + (size_t) t * n_embd * 3);
+    const float4 * nw4 = reinterpret_cast<const float4 *>(norm_w);
+    float4 * d4 = reinterpret_cast<float4 *>(dst + (size_t) t * n_embd);
+
+    float4 vals[NC_HC_V4_MAX_ITERS];
+    float sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < NC_HC_V4_MAX_ITERS; ++k) {
+        const int vi = tid + k * NC_HC_V4_BLOCK;
+        if (vi < n_vec4) {
+            const float4 a = s4[vi * 3 + 0];
+            const float4 b = s4[vi * 3 + 1];
+            const float4 c = s4[vi * 3 + 2];
+            const float v0 = fmaf(w0, a.x, fmaf(w1, a.y, w2 * a.z));
+            const float v1 = fmaf(w0, a.w, fmaf(w1, b.x, w2 * b.y));
+            const float v2 = fmaf(w0, b.z, fmaf(w1, b.w, w2 * c.x));
+            const float v3 = fmaf(w0, c.y, fmaf(w1, c.z, w2 * c.w));
+            vals[k] = make_float4(v0, v1, v2, v3);
+            sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3, sq))));
+        }
+    }
+    const float inv_rms = rsqrtf(nc_hc_block_reduce_sum<NC_HC_V4_BLOCK>(sq) / (float) n_embd + eps);
+#pragma unroll
+    for (int k = 0; k < NC_HC_V4_MAX_ITERS; ++k) {
+        const int vi = tid + k * NC_HC_V4_BLOCK;
+        if (vi < n_vec4) {
+            const float4 nw = nw4[vi];
+            const float4 v  = vals[k];
+            d4[vi] = make_float4(v.x * inv_rms * nw.x, v.y * inv_rms * nw.y,
+                                 v.z * inv_rms * nw.z, v.w * inv_rms * nw.w);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 4) void nemochonk_hc3_write_only_kernel(
+        const float * __restrict__ mix,
+        const float * __restrict__ w_write,
+        const float * streams_in,
+        const float * __restrict__ update,
+        float * streams_out,
+        int total_cols) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= total_cols) {
+        return;
+    }
+    const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
+    const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
+    const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
+    const float w0  = w_write[0], w1 = w_write[1], w2 = w_write[2];
+
+    const float * si = streams_in + (size_t) col * 3;
+    const float x0 = si[0];
+    const float x1 = si[1];
+    const float x2 = si[2];
+    const float u  = update[col];
+
+    const float y0 = fmaf(m00, x0, fmaf(m01, x1, fmaf(m02, x2, w0 * u)));
+    const float y1 = fmaf(m10, x0, fmaf(m11, x1, fmaf(m12, x2, w1 * u)));
+    const float y2 = fmaf(m20, x0, fmaf(m21, x1, fmaf(m22, x2, w2 * u)));
+
+    float * so = streams_out + (size_t) col * 3;
+    so[0] = y0;
+    so[1] = y1;
+    so[2] = y2;
+}
+
+__global__ __launch_bounds__(256, 4) void nemochonk_hc3_write_only_vec4_kernel(
+        const float * __restrict__ mix,
+        const float * __restrict__ w_write,
+        const float * streams_in,
+        const float * __restrict__ update,
+        float * streams_out,
+        int total_vec4) {
+    const int vi = blockIdx.x * blockDim.x + threadIdx.x;
+    if (vi >= total_vec4) {
+        return;
+    }
+    const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
+    const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
+    const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
+    const float w0  = w_write[0], w1 = w_write[1], w2 = w_write[2];
+
+    const float4 * si4 = reinterpret_cast<const float4 *>(streams_in) + (size_t) vi * 3;
+    const float4 a = si4[0];
+    const float4 b = si4[1];
+    const float4 c = si4[2];
+    const float4 u = reinterpret_cast<const float4 *>(update)[vi];
+
+    const float y00 = fmaf(m00, a.x, fmaf(m01, a.y, fmaf(m02, a.z, w0 * u.x)));
+    const float y10 = fmaf(m10, a.x, fmaf(m11, a.y, fmaf(m12, a.z, w1 * u.x)));
+    const float y20 = fmaf(m20, a.x, fmaf(m21, a.y, fmaf(m22, a.z, w2 * u.x)));
+
+    const float y01 = fmaf(m00, a.w, fmaf(m01, b.x, fmaf(m02, b.y, w0 * u.y)));
+    const float y11 = fmaf(m10, a.w, fmaf(m11, b.x, fmaf(m12, b.y, w1 * u.y)));
+    const float y21 = fmaf(m20, a.w, fmaf(m21, b.x, fmaf(m22, b.y, w2 * u.y)));
+
+    const float y02 = fmaf(m00, b.z, fmaf(m01, b.w, fmaf(m02, c.x, w0 * u.z)));
+    const float y12 = fmaf(m10, b.z, fmaf(m11, b.w, fmaf(m12, c.x, w1 * u.z)));
+    const float y22 = fmaf(m20, b.z, fmaf(m21, b.w, fmaf(m22, c.x, w2 * u.z)));
+
+    const float y03 = fmaf(m00, c.y, fmaf(m01, c.z, fmaf(m02, c.w, w0 * u.w)));
+    const float y13 = fmaf(m10, c.y, fmaf(m11, c.z, fmaf(m12, c.w, w1 * u.w)));
+    const float y23 = fmaf(m20, c.y, fmaf(m21, c.z, fmaf(m22, c.w, w2 * u.w)));
+
+    float4 * so4 = reinterpret_cast<float4 *>(streams_out) + (size_t) vi * 3;
+    so4[0] = make_float4(y00, y10, y20, y01);
+    so4[1] = make_float4(y11, y21, y02, y12);
+    so4[2] = make_float4(y22, y03, y13, y23);
+}
+
+template <bool WRITE_STREAMS>
+__global__ __launch_bounds__(NC_HC_BLOCK, 2) void nemochonk_hc3_write_read_rms_kernel(
+        const float * __restrict__ mix,
+        const float * __restrict__ w_write,
+        const float * streams_in,
+        const float * update,
+        float * streams_out,
+        const float * __restrict__ r_w,
+        const float * __restrict__ norm_w,
+        float * read_dst,
+        int n_embd,
+        float eps) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
+    const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
+    const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
+    const float w0  = w_write[0], w1 = w_write[1], w2 = w_write[2];
+    const float r0  = r_w[0],     r1 = r_w[1],     r2 = r_w[2];
+
+    const float * si_base = streams_in  + (size_t) t * n_embd * 3;
+    float       * so_base = WRITE_STREAMS ? (streams_out + (size_t) t * n_embd * 3) : nullptr;
+    const float * u_base  = update      + (size_t) t * n_embd;
+    float       * d_base  = read_dst    + (size_t) t * n_embd;
+
+    float vals[NC_HC_MAX_ITERS];
+    float sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < NC_HC_MAX_ITERS; ++k) {
+        const int c = tid + k * NC_HC_BLOCK;
+        if (c < n_embd) {
+            const float * si = si_base + c * 3;
+            const float x0 = si[0];
+            const float x1 = si[1];
+            const float x2 = si[2];
+            const float u  = u_base[c];
+
+            const float y0 = fmaf(m00, x0, fmaf(m01, x1, fmaf(m02, x2, w0 * u)));
+            const float y1 = fmaf(m10, x0, fmaf(m11, x1, fmaf(m12, x2, w1 * u)));
+            const float y2 = fmaf(m20, x0, fmaf(m21, x1, fmaf(m22, x2, w2 * u)));
+
+            if constexpr (WRITE_STREAMS) {
+                float * so = so_base + c * 3;
+                so[0] = y0;
+                so[1] = y1;
+                so[2] = y2;
+            }
+
+            const float v = fmaf(r0, y0, fmaf(r1, y1, r2 * y2));
+            vals[k] = v;
+            sq = fmaf(v, v, sq);
+        }
+    }
+    const float inv_rms = rsqrtf(nc_hc_block_reduce_sum<NC_HC_BLOCK>(sq) / (float) n_embd + eps);
+#pragma unroll
+    for (int k = 0; k < NC_HC_MAX_ITERS; ++k) {
+        const int c = tid + k * NC_HC_BLOCK;
+        if (c < n_embd) {
+            d_base[c] = vals[k] * inv_rms * norm_w[c];
+        }
+    }
+}
+
+template <bool WRITE_STREAMS, bool ADD_U2 = false, bool DUAL_READ = false, int MAX_ITERS = NC_HC_V4_MAX_ITERS, int BLOCK = NC_HC_V4_BLOCK>
+__global__ __launch_bounds__(BLOCK, BLOCK <= 256 ? 2 : 1) void nemochonk_hc3_write_read_rms_vec4_kernel(
+        const float * __restrict__ mix,
+        const float * __restrict__ w_write,
+        const float * streams_in,
+        const float * update,
+        const float * update2,
+        float * streams_out,
+        const float * __restrict__ r_w,
+        const float * __restrict__ norm_w,
+        float * read_dst,
+        const float * __restrict__ r_w2,
+        const float * __restrict__ norm_w2,
+        float * read_dst2,
+        int n_embd,
+        float eps,
+        float eps2) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int n_vec4 = n_embd >> 2;
+
+    const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
+    const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
+    const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
+    const float w0  = w_write[0], w1 = w_write[1], w2 = w_write[2];
+    const float r0  = r_w[0],     r1 = r_w[1],     r2 = r_w[2];
+    const float q0  = DUAL_READ ? r_w2[0] : 0.0f;
+    const float q1  = DUAL_READ ? r_w2[1] : 0.0f;
+    const float q2  = DUAL_READ ? r_w2[2] : 0.0f;
+
+    const float4 * si4  = reinterpret_cast<const float4 *>(streams_in + (size_t) t * n_embd * 3);
+    float4       * so4  = WRITE_STREAMS ? reinterpret_cast<float4 *>(streams_out + (size_t) t * n_embd * 3) : nullptr;
+    const float4 * u4   = reinterpret_cast<const float4 *>(update + (size_t) t * n_embd);
+    const float4 * u24  = ADD_U2 ? reinterpret_cast<const float4 *>(update2 + (size_t) t * n_embd) : nullptr;
+    const float4 * nw4  = reinterpret_cast<const float4 *>(norm_w);
+    float4       * d4   = reinterpret_cast<float4 *>(read_dst + (size_t) t * n_embd);
+    const float4 * nw24 = DUAL_READ ? reinterpret_cast<const float4 *>(norm_w2) : nullptr;
+    float4       * d24  = DUAL_READ ? reinterpret_cast<float4 *>(read_dst2 + (size_t) t * n_embd) : nullptr;
+
+    float4 vals[MAX_ITERS];
+    float4 vals2[DUAL_READ ? MAX_ITERS : 1];
+    float sq = 0.0f;
+    float sq2 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < MAX_ITERS; ++k) {
+        const int vi = tid + k * BLOCK;
+        if (vi < n_vec4) {
+            const float4 a = si4[vi * 3 + 0];
+            const float4 b = si4[vi * 3 + 1];
+            const float4 c = si4[vi * 3 + 2];
+            float4 u = u4[vi];
+            if constexpr (ADD_U2) {
+                const float4 ub = u24[vi];
+                u.x += ub.x; u.y += ub.y; u.z += ub.z; u.w += ub.w;
+            }
+
+            const float y00 = fmaf(m00, a.x, fmaf(m01, a.y, fmaf(m02, a.z, w0 * u.x)));
+            const float y10 = fmaf(m10, a.x, fmaf(m11, a.y, fmaf(m12, a.z, w1 * u.x)));
+            const float y20 = fmaf(m20, a.x, fmaf(m21, a.y, fmaf(m22, a.z, w2 * u.x)));
+
+            const float y01 = fmaf(m00, a.w, fmaf(m01, b.x, fmaf(m02, b.y, w0 * u.y)));
+            const float y11 = fmaf(m10, a.w, fmaf(m11, b.x, fmaf(m12, b.y, w1 * u.y)));
+            const float y21 = fmaf(m20, a.w, fmaf(m21, b.x, fmaf(m22, b.y, w2 * u.y)));
+
+            const float y02 = fmaf(m00, b.z, fmaf(m01, b.w, fmaf(m02, c.x, w0 * u.z)));
+            const float y12 = fmaf(m10, b.z, fmaf(m11, b.w, fmaf(m12, c.x, w1 * u.z)));
+            const float y22 = fmaf(m20, b.z, fmaf(m21, b.w, fmaf(m22, c.x, w2 * u.z)));
+
+            const float y03 = fmaf(m00, c.y, fmaf(m01, c.z, fmaf(m02, c.w, w0 * u.w)));
+            const float y13 = fmaf(m10, c.y, fmaf(m11, c.z, fmaf(m12, c.w, w1 * u.w)));
+            const float y23 = fmaf(m20, c.y, fmaf(m21, c.z, fmaf(m22, c.w, w2 * u.w)));
+
+            if constexpr (WRITE_STREAMS) {
+                so4[vi * 3 + 0] = make_float4(y00, y10, y20, y01);
+                so4[vi * 3 + 1] = make_float4(y11, y21, y02, y12);
+                so4[vi * 3 + 2] = make_float4(y22, y03, y13, y23);
+            }
+
+            const float v0 = fmaf(r0, y00, fmaf(r1, y10, r2 * y20));
+            const float v1 = fmaf(r0, y01, fmaf(r1, y11, r2 * y21));
+            const float v2 = fmaf(r0, y02, fmaf(r1, y12, r2 * y22));
+            const float v3 = fmaf(r0, y03, fmaf(r1, y13, r2 * y23));
+            vals[k] = make_float4(v0, v1, v2, v3);
+            sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3, sq))));
+
+            if constexpr (DUAL_READ) {
+                const float p0 = fmaf(q0, y00, fmaf(q1, y10, q2 * y20));
+                const float p1 = fmaf(q0, y01, fmaf(q1, y11, q2 * y21));
+                const float p2 = fmaf(q0, y02, fmaf(q1, y12, q2 * y22));
+                const float p3 = fmaf(q0, y03, fmaf(q1, y13, q2 * y23));
+                vals2[k] = make_float4(p0, p1, p2, p3);
+                sq2 = fmaf(p0, p0, fmaf(p1, p1, fmaf(p2, p2, fmaf(p3, p3, sq2))));
+            }
+        }
+    }
+    float inv_rms = 0.0f;
+    float inv_rms2 = 0.0f;
+    if constexpr (DUAL_READ) {
+        const float2 sqs = nc_hc_block_reduce_sum2<BLOCK>(sq, sq2);
+        inv_rms  = rsqrtf(sqs.x / (float) n_embd + eps);
+        inv_rms2 = rsqrtf(sqs.y / (float) n_embd + eps2);
+    } else {
+        inv_rms = rsqrtf(nc_hc_block_reduce_sum<BLOCK>(sq) / (float) n_embd + eps);
+    }
+#pragma unroll
+    for (int k = 0; k < MAX_ITERS; ++k) {
+        const int vi = tid + k * BLOCK;
+        if (vi < n_vec4) {
+            const float4 nw = nw4[vi];
+            const float4 v  = vals[k];
+            d4[vi] = make_float4(v.x * inv_rms * nw.x, v.y * inv_rms * nw.y,
+                                 v.z * inv_rms * nw.z, v.w * inv_rms * nw.w);
+            if constexpr (DUAL_READ) {
+                const float4 nw2 = nw24[vi];
+                const float4 v2  = vals2[k];
+                d24[vi] = make_float4(v2.x * inv_rms2 * nw2.x, v2.y * inv_rms2 * nw2.y,
+                                      v2.z * inv_rms2 * nw2.z, v2.w * inv_rms2 * nw2.w);
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 4) void relu_clamp_sqr_f32_vec4_kernel(
+        const float4 * __restrict__ src,
+        float4 * __restrict__ dst,
+        int n_vec4,
+        float limit,
+        float inv_limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_vec4) {
+        return;
+    }
+    const float4 v = src[i];
+    auto fn = [limit, inv_limit](float x) {
+        if (x <= 0.0f) return 0.0f;
+        const float y = limit * tanhf(x * inv_limit);
+        return y * y;
+    };
+    dst[i] = make_float4(fn(v.x), fn(v.y), fn(v.z), fn(v.w));
+}
+
+static inline bool nc_hc_aligned16(const void * p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
+}
+
+} // namespace
+
+bool ggml_cuda_op_nemochonk_hc_read_rms(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_read,
+        const ggml_tensor * streams,
+        const ggml_tensor * norm_w,
+        ggml_tensor * dst,
+        float eps) {
+    if (!w_read || !streams || !norm_w || !dst ||
+            w_read->type != GGML_TYPE_F32 || streams->type != GGML_TYPE_F32 ||
+            norm_w->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(w_read) || !ggml_is_contiguous(streams) ||
+            !ggml_is_contiguous(norm_w) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const int64_t n_embd   = dst->ne[0];
+    const int64_t n_tokens = dst->ne[1];
+    if (streams->ne[0] != 3 || w_read->ne[0] != 3 || ggml_nelements(w_read) != 3 ||
+            dst->ne[2] != 1 || dst->ne[3] != 1 ||
+            streams->ne[1] != n_embd * n_tokens || streams->ne[2] != 1 || streams->ne[3] != 1 ||
+            ggml_nelements(norm_w) != n_embd ||
+            n_embd < 1 || n_embd > NC_HC_BLOCK * NC_HC_MAX_ITERS || n_tokens < 1 || n_tokens > 65535) {
+        return false;
+    }
+    if ((n_embd & 3) == 0 && n_embd <= NC_HC_V4_BLOCK * NC_HC_V4_MAX_ITERS * 4 &&
+            nc_hc_aligned16(streams->data) && nc_hc_aligned16(norm_w->data) && nc_hc_aligned16(dst->data)) {
+        nemochonk_hc3_read_rms_vec4_kernel<<<(unsigned) n_tokens, NC_HC_V4_BLOCK, 0, ctx.stream()>>>(
+            (const float *) w_read->data,
+            (const float *) streams->data,
+            (const float *) norm_w->data,
+            (float *) dst->data,
+            (int) n_embd, eps);
+    } else {
+        nemochonk_hc3_read_rms_kernel<<<(unsigned) n_tokens, NC_HC_BLOCK, 0, ctx.stream()>>>(
+            (const float *) w_read->data,
+            (const float *) streams->data,
+            (const float *) norm_w->data,
+            (float *) dst->data,
+            (int) n_embd, eps);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool ggml_cuda_op_nemochonk_hc_write(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mix,
+        const ggml_tensor * w_write,
+        const ggml_tensor * streams_in,
+        const ggml_tensor * update,
+        ggml_tensor * streams_out,
+        const ggml_tensor * r_w,
+        const ggml_tensor * norm_w,
+        ggml_tensor * read_dst,
+        float eps,
+        const ggml_tensor * update2,
+        const ggml_tensor * r_w2,
+        const ggml_tensor * norm_w2,
+        ggml_tensor * read_dst2,
+        float eps2) {
+    if (!mix || !w_write || !streams_in || !update || (streams_out == nullptr && read_dst == nullptr) ||
+            mix->type != GGML_TYPE_F32 || w_write->type != GGML_TYPE_F32 ||
+            streams_in->type != GGML_TYPE_F32 || update->type != GGML_TYPE_F32 ||
+            (update2 != nullptr && (update2->type != GGML_TYPE_F32 || !ggml_is_contiguous(update2))) ||
+            (streams_out != nullptr && streams_out->type != GGML_TYPE_F32) ||
+            !ggml_is_contiguous(mix) || !ggml_is_contiguous(w_write) ||
+            !ggml_is_contiguous(streams_in) || !ggml_is_contiguous(update) ||
+            (streams_out != nullptr && !ggml_is_contiguous(streams_out))) {
+        return false;
+    }
+    const int64_t total_cols = streams_in->ne[1];
+    if (mix->ne[0] != 3 || mix->ne[1] != 3 || ggml_nelements(mix) != 9 ||
+            ggml_nelements(w_write) != 3 ||
+            streams_in->ne[0] != 3 || streams_in->ne[2] != 1 || streams_in->ne[3] != 1 ||
+            (streams_out != nullptr && (streams_out->ne[0] != 3 || streams_out->ne[1] != total_cols ||
+                streams_out->ne[2] != 1 || streams_out->ne[3] != 1)) ||
+            ggml_nelements(update) != total_cols ||
+            (update2 != nullptr && ggml_nelements(update2) != total_cols) || total_cols < 1) {
+        return false;
+    }
+    if (read_dst != nullptr) {
+        if (!r_w || !norm_w ||
+                r_w->type != GGML_TYPE_F32 || norm_w->type != GGML_TYPE_F32 || read_dst->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(r_w) || !ggml_is_contiguous(norm_w) || !ggml_is_contiguous(read_dst) ||
+                ggml_nelements(r_w) != 3 || read_dst->ne[2] != 1 || read_dst->ne[3] != 1) {
+            return false;
+        }
+        const int64_t n_embd   = read_dst->ne[0];
+        const int64_t n_tokens = read_dst->ne[1];
+        if (n_embd * n_tokens != total_cols || ggml_nelements(norm_w) != n_embd ||
+                n_embd < 1 || n_embd > NC_HC_BLOCK * NC_HC_MAX_ITERS || n_tokens < 1 || n_tokens > 65535) {
+            return false;
+        }
+        const bool has_r2 = (read_dst2 != nullptr);
+        if (has_r2) {
+            if (!r_w2 || !norm_w2 ||
+                    r_w2->type != GGML_TYPE_F32 || norm_w2->type != GGML_TYPE_F32 || read_dst2->type != GGML_TYPE_F32 ||
+                    !ggml_is_contiguous(r_w2) || !ggml_is_contiguous(norm_w2) || !ggml_is_contiguous(read_dst2) ||
+                    ggml_nelements(r_w2) != 3 || read_dst2->ne[0] != n_embd || read_dst2->ne[1] != n_tokens ||
+                    read_dst2->ne[2] != 1 || read_dst2->ne[3] != 1 || ggml_nelements(norm_w2) != n_embd) {
+                return false;
+            }
+        }
+        const bool use_vec4 = (n_embd & 3) == 0 && n_embd <= NC_HC_V4_BLOCK * NC_HC_V4_MAX_ITERS * 4 &&
+            nc_hc_aligned16(streams_in->data) && nc_hc_aligned16(update->data) &&
+            (update2 == nullptr || nc_hc_aligned16(update2->data)) &&
+            (streams_out == nullptr || nc_hc_aligned16(streams_out->data)) &&
+            nc_hc_aligned16(norm_w->data) && nc_hc_aligned16(read_dst->data) &&
+            (!has_r2 || (nc_hc_aligned16(norm_w2->data) && nc_hc_aligned16(read_dst2->data)));
+        if (!use_vec4 && (update2 != nullptr || has_r2)) {
+            return false;
+        }
+        const float * u2_p  = update2 ? (const float *) update2->data : nullptr;
+        const float * rw2_p = has_r2 ? (const float *) r_w2->data : nullptr;
+        const float * nw2_p = has_r2 ? (const float *) norm_w2->data : nullptr;
+        float       * d2_p  = has_r2 ? (float *) read_dst2->data : nullptr;
+        if (streams_out != nullptr) {
+            if (use_vec4) {
+                const bool small_d = (n_embd <= 4096);
+                auto launch_wr = [&](auto add_tag, auto dual_tag) {
+                    constexpr bool AU = decltype(add_tag)::value;
+                    constexpr bool DR = decltype(dual_tag)::value;
+                    if (small_d) {
+                        nemochonk_hc3_write_read_rms_vec4_kernel<true, AU, DR, 4><<<(unsigned) n_tokens, NC_HC_V4_BLOCK, 0, ctx.stream()>>>(
+                            (const float *) mix->data, (const float *) w_write->data,
+                            (const float *) streams_in->data, (const float *) update->data, u2_p,
+                            (float *) streams_out->data, (const float *) r_w->data,
+                            (const float *) norm_w->data, (float *) read_dst->data,
+                            rw2_p, nw2_p, d2_p, (int) n_embd, eps, eps2);
+                    } else {
+                        nemochonk_hc3_write_read_rms_vec4_kernel<true, AU, DR, NC_HC_V4_MAX_ITERS><<<(unsigned) n_tokens, NC_HC_V4_BLOCK, 0, ctx.stream()>>>(
+                            (const float *) mix->data, (const float *) w_write->data,
+                            (const float *) streams_in->data, (const float *) update->data, u2_p,
+                            (float *) streams_out->data, (const float *) r_w->data,
+                            (const float *) norm_w->data, (float *) read_dst->data,
+                            rw2_p, nw2_p, d2_p, (int) n_embd, eps, eps2);
+                    }
+                };
+                if (update2 != nullptr) {
+                    if (has_r2) { launch_wr(std::true_type{}, std::true_type{}); }
+                    else        { launch_wr(std::true_type{}, std::false_type{}); }
+                } else {
+                    if (has_r2) { launch_wr(std::false_type{}, std::true_type{}); }
+                    else        { launch_wr(std::false_type{}, std::false_type{}); }
+                }
+            } else {
+                nemochonk_hc3_write_read_rms_kernel<true><<<(unsigned) n_tokens, NC_HC_BLOCK, 0, ctx.stream()>>>(
+                    (const float *) mix->data, (const float *) w_write->data,
+                    (const float *) streams_in->data, (const float *) update->data,
+                    (float *) streams_out->data, (const float *) r_w->data,
+                    (const float *) norm_w->data, (float *) read_dst->data, (int) n_embd, eps);
+            }
+        } else {
+            if (use_vec4 && !has_r2) {
+                if (update2 != nullptr) {
+                    nemochonk_hc3_write_read_rms_vec4_kernel<false, true, false><<<(unsigned) n_tokens, NC_HC_V4_BLOCK, 0, ctx.stream()>>>(
+                        (const float *) mix->data, (const float *) w_write->data,
+                        (const float *) streams_in->data, (const float *) update->data, u2_p,
+                        nullptr, (const float *) r_w->data,
+                        (const float *) norm_w->data, (float *) read_dst->data,
+                        nullptr, nullptr, nullptr, (int) n_embd, eps, 0.0f);
+                } else {
+                    nemochonk_hc3_write_read_rms_vec4_kernel<false, false, false><<<(unsigned) n_tokens, NC_HC_V4_BLOCK, 0, ctx.stream()>>>(
+                        (const float *) mix->data, (const float *) w_write->data,
+                        (const float *) streams_in->data, (const float *) update->data, nullptr,
+                        nullptr, (const float *) r_w->data,
+                        (const float *) norm_w->data, (float *) read_dst->data,
+                        nullptr, nullptr, nullptr, (int) n_embd, eps, 0.0f);
+                }
+            } else if (!has_r2 && update2 == nullptr) {
+                nemochonk_hc3_write_read_rms_kernel<false><<<(unsigned) n_tokens, NC_HC_BLOCK, 0, ctx.stream()>>>(
+                    (const float *) mix->data, (const float *) w_write->data,
+                    (const float *) streams_in->data, (const float *) update->data,
+                    nullptr, (const float *) r_w->data,
+                    (const float *) norm_w->data, (float *) read_dst->data, (int) n_embd, eps);
+            } else {
+                return false;
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    if (update2 != nullptr || read_dst2 != nullptr) {
+        return false;
+    }
+    if ((total_cols & 3) == 0 &&
+            nc_hc_aligned16(streams_in->data) && nc_hc_aligned16(update->data) && nc_hc_aligned16(streams_out->data)) {
+        const int64_t total_vec4 = total_cols >> 2;
+        const int64_t blocks = (total_vec4 + 255) / 256;
+        if (blocks > 2147483647LL) {
+            return false;
+        }
+        nemochonk_hc3_write_only_vec4_kernel<<<(unsigned) blocks, 256, 0, ctx.stream()>>>(
+            (const float *) mix->data, (const float *) w_write->data,
+            (const float *) streams_in->data, (const float *) update->data,
+            (float *) streams_out->data, (int) total_vec4);
+    } else {
+        const int64_t blocks = (total_cols + 255) / 256;
+        if (blocks > 2147483647LL) {
+            return false;
+        }
+        nemochonk_hc3_write_only_kernel<<<(unsigned) blocks, 256, 0, ctx.stream()>>>(
+            (const float *) mix->data, (const float *) w_write->data,
+            (const float *) streams_in->data, (const float *) update->data,
+            (float *) streams_out->data, (int) total_cols);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+namespace {
+
+static constexpr int NC_GDP_MAX_T = 8;
+static constexpr int NC_GDP_MAX_K = 8;
+
+struct nc_conv3_slots_arg {
+    float * dst[NC_GDP_MAX_K];
+    int     s_idx[NC_GDP_MAX_K];
+    int     n_slots;
+};
+
+template <int T>
+__global__ __launch_bounds__(256, 4) void nemochonk_gdp_conv3_silu_kernel(
+        const float * __restrict__ q_raw,
+        const float * __restrict__ k_raw,
+        const float * __restrict__ v_raw,
+        const float * state_in,
+        const float * cache_base,
+        const int32_t * __restrict__ cache_rows,
+        int64_t cache_row_stride,
+        const float * __restrict__ conv_w,
+        nc_conv3_slots_arg slots,
+        float * __restrict__ mixed_out,
+        int c_q,
+        int c_qk,
+        int channels) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) {
+        return;
+    }
+
+    const float * si = (cache_rows != nullptr)
+        ? (cache_base + (int64_t) cache_rows[0] * cache_row_stride + (size_t) c * 3)
+        : (state_in + (size_t) c * 3);
+
+    float buf[3 + T];
+    buf[0] = si[0];
+    buf[1] = si[1];
+    buf[2] = si[2];
+
+    if (c < c_q) {
+#pragma unroll
+        for (int ti = 0; ti < T; ++ti) {
+            buf[3 + ti] = q_raw[(size_t) ti * c_q + c];
+        }
+    } else if (c < c_qk) {
+        const int ck  = c - c_q;
+        const int n_k = c_qk - c_q;
+#pragma unroll
+        for (int ti = 0; ti < T; ++ti) {
+            buf[3 + ti] = k_raw[(size_t) ti * n_k + ck];
+        }
+    } else {
+        const int cv  = c - c_qk;
+        const int n_v = channels - c_qk;
+#pragma unroll
+        for (int ti = 0; ti < T; ++ti) {
+            buf[3 + ti] = v_raw[(size_t) ti * n_v + cv];
+        }
+    }
+
+    for (int m = 0; m < slots.n_slots; ++m) {
+        float * so = slots.dst[m] + (size_t) c * 3;
+        const int s = slots.s_idx[m];
+        so[0] = buf[s + 0];
+        so[1] = buf[s + 1];
+        so[2] = buf[s + 2];
+    }
+
+    const float4 w = reinterpret_cast<const float4 *>(conv_w)[c];
+#pragma unroll
+    for (int ti = 0; ti < T; ++ti) {
+        const float acc = fmaf(w.x, buf[ti + 0], fmaf(w.y, buf[ti + 1], fmaf(w.z, buf[ti + 2], w.w * buf[ti + 3])));
+        mixed_out[(size_t) ti * channels + c] = acc / (1.0f + expf(-acc));
+    }
+}
+
+template <int T>
+__global__ __launch_bounds__(128, 8) void nemochonk_gdp_alpha_beta_bf16_kernel(
+        const nv_bfloat16 * __restrict__ w_beta,
+        const nv_bfloat16 * __restrict__ w_alpha,
+        const float * __restrict__ x,
+        const float * __restrict__ dt_b,
+        const float * __restrict__ ssm_a,
+        float * __restrict__ beta_out,
+        float * __restrict__ g_out,
+        int n_embd,
+        int n_beta,
+        int n_alpha,
+        bool has_clamp,
+        float clamp_min,
+        float clamp_max) {
+    const int bid = blockIdx.x;
+    const bool is_alpha = (bid < n_alpha);
+    const int row = is_alpha ? bid : (bid - n_alpha);
+    const nv_bfloat16 * w_row = (is_alpha ? w_alpha : w_beta) + (size_t) row * n_embd;
+
+    const int n_vec8 = n_embd >> 3;
+    const int n_vec4 = n_embd >> 2;
+    const uint4  * w8 = reinterpret_cast<const uint4 *>(w_row);
+    const float4 * x4 = reinterpret_cast<const float4 *>(x);
+
+    float sum[T];
+#pragma unroll
+    for (int ti = 0; ti < T; ++ti) {
+        sum[ti] = 0.0f;
+    }
+
+    for (int i = threadIdx.x; i < n_vec8; i += 128) {
+        const uint4  wv = w8[i];
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&wv.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&wv.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&wv.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&wv.w));
+#pragma unroll
+        for (int ti = 0; ti < T; ++ti) {
+            const float4 xa = x4[(size_t) ti * n_vec4 + i * 2 + 0];
+            const float4 xb = x4[(size_t) ti * n_vec4 + i * 2 + 1];
+            float s = sum[ti];
+            s = fmaf(f0.x, xa.x, s);
+            s = fmaf(f0.y, xa.y, s);
+            s = fmaf(f1.x, xa.z, s);
+            s = fmaf(f1.y, xa.w, s);
+            s = fmaf(f2.x, xb.x, s);
+            s = fmaf(f2.y, xb.y, s);
+            s = fmaf(f3.x, xb.z, s);
+            s = fmaf(f3.y, xb.w, s);
+            sum[ti] = s;
+        }
+    }
+
+    __shared__ float smem[4 * T];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int ti = 0; ti < T; ++ti) {
+        sum[ti] = warp_reduce_sum(sum[ti]);
+        if (lane == 0) {
+            smem[ti * 4 + warp] = sum[ti];
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const float dt_val = (is_alpha && lane == 0) ? dt_b[row]  : 0.0f;
+        const float a_val  = (is_alpha && lane == 0) ? ssm_a[row] : 0.0f;
+#pragma unroll
+        for (int ti = 0; ti < T; ++ti) {
+            float tot = (lane < 4) ? smem[ti * 4 + lane] : 0.0f;
+            tot += __shfl_xor_sync(0xffffffffu, tot, 2);
+            tot += __shfl_xor_sync(0xffffffffu, tot, 1);
+            if (lane == 0) {
+                if (is_alpha) {
+                    float v = tot + dt_val;
+                    v = (v > 20.0f) ? v : log1pf(expf(v));
+                    v *= a_val;
+                    if (has_clamp) {
+                        v = fminf(clamp_max, fmaxf(clamp_min, v));
+                    }
+                    g_out[(size_t) ti * n_alpha + row] = v;
+                } else {
+                    beta_out[(size_t) ti * n_beta + row] = 1.0f / (1.0f + expf(-tot));
+                }
+            }
+        }
+    }
+}
+
+#if !defined(GGML_USE_HIP)
+struct nc_gdp_rms_scratch {
+    float        * head_sq  = nullptr;
+    unsigned int * head_cnt = nullptr;
+};
+
+static nc_gdp_rms_scratch nc_gdp_get_scratch(int device, int stream_no, cudaStream_t stream) {
+    static std::mutex mtx;
+    static nc_gdp_rms_scratch table[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
+    std::lock_guard<std::mutex> lock(mtx);
+    auto & e = table[device][stream_no];
+    if (e.head_sq == nullptr) {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone) {
+            return {};
+        }
+        ggml_cuda_set_device(device);
+        void * p = nullptr;
+        constexpr size_t n_sq  = 128 * NC_GDP_MAX_T;
+        constexpr size_t n_cnt = 128;
+        const size_t nbytes = n_sq * sizeof(float) + n_cnt * sizeof(unsigned int);
+        CUDA_CHECK(cudaMalloc(&p, nbytes));
+        CUDA_CHECK(cudaMemset(p, 0, nbytes));
+        e.head_sq  = static_cast<float *>(p);
+        e.head_cnt = reinterpret_cast<unsigned int *>(e.head_sq + n_sq);
+    }
+    return e;
+}
+
+template <int T>
+__global__ __launch_bounds__(128, 4) void nemochonk_gdp_rect128x64_r3_kernel(
+        const float * __restrict__ mixed,
+        const float * __restrict__ g_in,
+        const float * __restrict__ beta_in,
+        const float * __restrict__ g_raw,
+        const float * __restrict__ ssm_norm,
+        const float * state_in,
+        const float * cache_base,
+        const int32_t * __restrict__ cache_rows,
+        int64_t cache_row_stride,
+        float * state_out_base,
+        int64_t state_slot_stride,
+        int n_written,
+        float * __restrict__ dst,
+        float * head_sq,
+        unsigned int * head_cnt,
+        int H,
+        float eps_l2,
+        float eps_rms) {
+    // Grid: (H, 4), Block: (32, 4). Each warp owns 4 columns of v=64; 4 warps/CTA x 4 CTAs = 64 cols.
+    const int h    = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int col0 = blockIdx.y * 16 + warp * 4;
+
+    const size_t head_col_offs = (size_t) h * (128 * 128) + (size_t) col0 * 128;
+    const float * s_in_ptr = (cache_rows != nullptr)
+        ? (cache_base + (int64_t) cache_rows[0] * cache_row_stride + head_col_offs)
+        : (state_in + head_col_offs);
+
+    // State layout is [128, 128, H]: col c has 128 contiguous floats at head_state + c * 128.
+    // Columns [64..127] are permanently zero (v is zero-padded from 64 to 128), so only [0..63] are touched.
+    float s[4][4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            s[c][r] = s_in_ptr[c * 128 + r * 32 + lane];
+        }
+    }
+
+    auto load_l2_norm = [&](const float * src, float (&vec)[4]) {
+        float sq = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float val = src[r * 32 + lane];
+            vec[r] = val;
+            sq = fmaf(val, val, sq);
+        }
+        sq = warp_reduce_sum(sq);
+        const float inv = rsqrtf(sq + eps_l2);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            vec[r] *= inv;
+        }
+    };
+
+    const int hd        = H * 128;
+    const int hv        = H * 64;
+    const int mixed_tok = H * 704;
+    const int beta_tok  = 3 * H;
+    constexpr float scale = 0.08838834764831845f; // 1.0f / sqrtf(128.0f)
+
+    float w_sq[T];
+    for (int ti = 0; ti < T; ++ti) {
+        const float * mixed_t = mixed + (size_t) ti * mixed_tok;
+        const float * q_src   = mixed_t + (size_t) h * 128;
+        const float * k0_src  = mixed_t + (size_t) hd + (size_t) h * 128;
+        const float * v0_src  = mixed_t + (size_t) hd * 4 + (size_t) h * 64;
+        const float * beta_t  = beta_in + (size_t) ti * beta_tok;
+
+        float k_reg[4];
+        const float decay0 = expf(g_in[(size_t) ti * H + h]);
+
+        // Step 0: apply decay0 and Householder update 0
+        {
+            load_l2_norm(k0_src, k_reg);
+            const float b0 = beta_t[h];
+            float kv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    kv[c] = fmaf(s[c][r], k_reg[r], kv[c]);
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    kv[c] += __shfl_xor_sync(0xffffffffu, kv[c], o);
+                }
+            }
+            float delta[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                delta[c] = (v0_src[col0 + c] - decay0 * kv[c]) * b0;
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    s[c][r] = fmaf(k_reg[r], delta[c], decay0 * s[c][r]);
+                }
+            }
+        }
+
+        // Step 1: Householder update 1 (decay = 1.0f)
+        {
+            load_l2_norm(k0_src + hd, k_reg);
+            const float b1 = beta_t[H + h];
+            const float * v1_src = v0_src + hv;
+            float kv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    kv[c] = fmaf(s[c][r], k_reg[r], kv[c]);
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    kv[c] += __shfl_xor_sync(0xffffffffu, kv[c], o);
+                }
+            }
+            float delta[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                delta[c] = (v1_src[col0 + c] - kv[c]) * b1;
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    s[c][r] = fmaf(k_reg[r], delta[c], s[c][r]);
+                }
+            }
+        }
+
+        // Step 2: Householder update 2 + query readout (scale = 1 / sqrt(128))
+        float out[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        {
+            load_l2_norm(k0_src + 2 * hd, k_reg);
+            float q_reg[4];
+            load_l2_norm(q_src, q_reg);
+            const float b2 = beta_t[2 * H + h];
+            const float * v2_src = v0_src + 2 * hv;
+            float kv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    kv[c] = fmaf(s[c][r], k_reg[r], kv[c]);
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    kv[c] += __shfl_xor_sync(0xffffffffu, kv[c], o);
+                }
+            }
+            float delta[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                delta[c] = (v2_src[col0 + c] - kv[c]) * b2;
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    s[c][r] = fmaf(k_reg[r], delta[c], s[c][r]);
+                    out[c]  = fmaf(s[c][r], q_reg[r], out[c]);
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    out[c] += __shfl_xor_sync(0xffffffffu, out[c], o);
+                }
+            }
+        }
+
+        // Write snapshot slot for this logical token boundary if within last n_written tokens
+        const int target_slot = T - 1 - ti;
+        if (target_slot < n_written) {
+            float * s_out_ptr = state_out_base + (int64_t) target_slot * state_slot_stride + head_col_offs;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    s_out_ptr[c * 128 + r * 32 + lane] = s[c][r];
+                }
+            }
+        }
+
+        if (lane == 0) {
+            float sq_t = 0.0f;
+            const size_t tok_base = (size_t) ti * hv + (size_t) h * 64 + col0;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const size_t idx = tok_base + c;
+                const float gv = g_raw[idx];
+                const float og = (out[c] * scale) * (gv / (1.0f + expf(-gv)));
+                dst[idx] = og;
+                sq_t = fmaf(og, og, sq_t);
+            }
+            w_sq[ti] = sq_t;
+        }
+    }
+
+    // Fused epilogue across all T tokens: out = rms_norm(out * scale * silu(g_raw)) * ssm_norm
+    __shared__ float sh_sq[4 * T];
+    __shared__ bool  sh_is_last;
+
+    if (lane == 0) {
+#pragma unroll
+        for (int ti = 0; ti < T; ++ti) {
+            sh_sq[ti * 4 + warp] = w_sq[ti];
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0 && lane == 0) {
+#pragma unroll
+        for (int ti = 0; ti < T; ++ti) {
+            const float cta_sq = sh_sq[ti * 4 + 0] + sh_sq[ti * 4 + 1] + sh_sq[ti * 4 + 2] + sh_sq[ti * 4 + 3];
+            atomicAdd(head_sq + ti * H + h, cta_sq);
+        }
+        __threadfence();
+        sh_is_last = (atomicInc(head_cnt + h, 3u) == 3u);
+    }
+    __syncthreads();
+
+    if (sh_is_last && warp == 0) {
+        const int h_base = h * 64;
+        const int c0 = lane;
+        const int c1 = lane + 32;
+        const float sn0 = ssm_norm[h_base + c0];
+        const float sn1 = ssm_norm[h_base + c1];
+#pragma unroll
+        for (int ti = 0; ti < T; ++ti) {
+            const float tot_sq = __ldcg(head_sq + ti * H + h);
+            if (lane == 0) {
+                head_sq[ti * H + h] = 0.0f;
+            }
+            const float inv_rms = rsqrtf(tot_sq * (1.0f / 64.0f) + eps_rms);
+            const size_t base = (size_t) ti * hv + (size_t) h_base;
+            const float v0 = __ldcg(dst + base + c0);
+            const float v1 = __ldcg(dst + base + c1);
+            dst[base + c0] = v0 * inv_rms * sn0;
+            dst[base + c1] = v1 * inv_rms * sn1;
+        }
+    }
+}
+#endif
+
+} // namespace
+
+bool ggml_cuda_op_nemochonk_gdp_conv3_silu(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * q_raw,
+        const ggml_tensor * k_raw,
+        const ggml_tensor * v_raw,
+        const ggml_tensor * state_in,
+        const ggml_tensor * conv_w,
+        ggml_tensor * const * state_outs,
+        const int * state_s_idx,
+        int n_state_slots,
+        ggml_tensor * mixed_out,
+        const float * state_cache_base,
+        const int32_t * state_cache_rows,
+        int64_t state_cache_row_stride) {
+    if (!q_raw || !k_raw || !v_raw || !state_in || !conv_w || !state_outs || !state_s_idx || !mixed_out ||
+            n_state_slots < 1 || n_state_slots > NC_GDP_MAX_K ||
+            q_raw->type != GGML_TYPE_F32 || k_raw->type != GGML_TYPE_F32 || v_raw->type != GGML_TYPE_F32 ||
+            state_in->type != GGML_TYPE_F32 || conv_w->type != GGML_TYPE_F32 || mixed_out->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(q_raw) || !ggml_is_contiguous(k_raw) || !ggml_is_contiguous(v_raw) ||
+            !ggml_is_contiguous(state_in) || !ggml_is_contiguous(conv_w) || !ggml_is_contiguous(mixed_out) ||
+            !nc_hc_aligned16(conv_w->data)) {
+        return false;
+    }
+    const int64_t T = q_raw->ne[1];
+    if (T < 1 || T > NC_GDP_MAX_T ||
+            k_raw->ne[1] != T || v_raw->ne[1] != T ||
+            q_raw->ne[2] != 1 || q_raw->ne[3] != 1 ||
+            k_raw->ne[2] != 1 || k_raw->ne[3] != 1 ||
+            v_raw->ne[2] != 1 || v_raw->ne[3] != 1) {
+        return false;
+    }
+    const int64_t c_q = q_raw->ne[0];
+    const int64_t c_k = k_raw->ne[0];
+    const int64_t c_v = v_raw->ne[0];
+    const int64_t channels = c_q + c_k + c_v;
+    if (conv_w->ne[0] != 4 || conv_w->ne[1] != channels ||
+            ggml_nelements(state_in) != 3 * channels ||
+            mixed_out->ne[0] != channels || mixed_out->ne[1] != T ||
+            ggml_nelements(mixed_out) != channels * T || channels < 1) {
+        return false;
+    }
+    nc_conv3_slots_arg slots {};
+    slots.n_slots = n_state_slots;
+    for (int m = 0; m < n_state_slots; ++m) {
+        if (!state_outs[m] || state_outs[m]->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(state_outs[m]) ||
+                ggml_nelements(state_outs[m]) != 3 * channels ||
+                state_s_idx[m] < 0 || state_s_idx[m] > (int) T) {
+            return false;
+        }
+        slots.dst[m]   = (float *) state_outs[m]->data;
+        slots.s_idx[m] = state_s_idx[m];
+    }
+    const int64_t blocks = (channels + 255) / 256;
+    auto launch = [&](auto tag) {
+        constexpr int TT = decltype(tag)::value;
+        nemochonk_gdp_conv3_silu_kernel<TT><<<(unsigned) blocks, 256, 0, ctx.stream()>>>(
+            (const float *) q_raw->data,
+            (const float *) k_raw->data,
+            (const float *) v_raw->data,
+            (const float *) state_in->data,
+            state_cache_base, state_cache_rows, state_cache_row_stride,
+            (const float *) conv_w->data,
+            slots,
+            (float *) mixed_out->data,
+            (int) c_q, (int) (c_q + c_k), (int) channels);
+    };
+    switch ((int) T) {
+        case 1: launch(std::integral_constant<int, 1>{}); break;
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 5: launch(std::integral_constant<int, 5>{}); break;
+        case 6: launch(std::integral_constant<int, 6>{}); break;
+        case 7: launch(std::integral_constant<int, 7>{}); break;
+        case 8: launch(std::integral_constant<int, 8>{}); break;
+        default: return false;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool ggml_cuda_op_nemochonk_gdp_alpha_beta_bf16(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_beta,
+        const ggml_tensor * w_alpha,
+        const ggml_tensor * x,
+        const ggml_tensor * dt_b,
+        const ggml_tensor * ssm_a,
+        ggml_tensor * beta_out,
+        ggml_tensor * g_out,
+        bool has_clamp,
+        float clamp_min,
+        float clamp_max) {
+    if (!w_beta || !w_alpha || !x || !dt_b || !ssm_a || !beta_out || !g_out ||
+            w_beta->type != GGML_TYPE_BF16 || w_alpha->type != GGML_TYPE_BF16 ||
+            x->type != GGML_TYPE_F32 || dt_b->type != GGML_TYPE_F32 || ssm_a->type != GGML_TYPE_F32 ||
+            beta_out->type != GGML_TYPE_F32 || g_out->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(w_beta) || !ggml_is_contiguous(w_alpha) || !ggml_is_contiguous(x) ||
+            !ggml_is_contiguous(dt_b) || !ggml_is_contiguous(ssm_a) ||
+            !ggml_is_contiguous(beta_out) || !ggml_is_contiguous(g_out)) {
+        return false;
+    }
+    const int64_t n_embd  = w_beta->ne[0];
+    const int64_t n_beta  = w_beta->ne[1];
+    const int64_t n_alpha = w_alpha->ne[1];
+    const int64_t T       = x->ne[1];
+    if (T < 1 || T > NC_GDP_MAX_T || x->ne[0] != n_embd || x->ne[2] != 1 || x->ne[3] != 1 ||
+            w_alpha->ne[0] != n_embd || (n_embd & 7) != 0 ||
+            ggml_nelements(dt_b) != n_alpha || ggml_nelements(ssm_a) != n_alpha ||
+            beta_out->ne[0] != n_beta || beta_out->ne[1] != T || ggml_nelements(beta_out) != n_beta * T ||
+            g_out->ne[0] != n_alpha || g_out->ne[1] != T || ggml_nelements(g_out) != n_alpha * T ||
+            !nc_hc_aligned16(w_beta->data) || !nc_hc_aligned16(w_alpha->data) || !nc_hc_aligned16(x->data)) {
+        return false;
+    }
+    auto launch = [&](auto tag) {
+        constexpr int TT = decltype(tag)::value;
+        nemochonk_gdp_alpha_beta_bf16_kernel<TT><<<(unsigned) (n_alpha + n_beta), 128, 0, ctx.stream()>>>(
+            (const nv_bfloat16 *) w_beta->data,
+            (const nv_bfloat16 *) w_alpha->data,
+            (const float *) x->data,
+            (const float *) dt_b->data,
+            (const float *) ssm_a->data,
+            (float *) beta_out->data,
+            (float *) g_out->data,
+            (int) n_embd, (int) n_beta, (int) n_alpha,
+            has_clamp, clamp_min, clamp_max);
+    };
+    switch ((int) T) {
+        case 1: launch(std::integral_constant<int, 1>{}); break;
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 5: launch(std::integral_constant<int, 5>{}); break;
+        case 6: launch(std::integral_constant<int, 6>{}); break;
+        case 7: launch(std::integral_constant<int, 7>{}); break;
+        case 8: launch(std::integral_constant<int, 8>{}); break;
+        default: return false;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool ggml_cuda_op_nemochonk_gdp_rect128x64_r3(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mixed,
+        const ggml_tensor * g,
+        const ggml_tensor * beta,
+        const ggml_tensor * g_raw,
+        const ggml_tensor * ssm_norm,
+        const ggml_tensor * state_in,
+        ggml_tensor * state_dst,
+        ggml_tensor * dst,
+        int H,
+        int T,
+        int n_written,
+        float eps_l2,
+        float eps_rms,
+        const float * state_cache_base,
+        const int32_t * state_cache_rows,
+        int64_t state_cache_row_stride) {
+#if defined(GGML_USE_HIP)
+    GGML_UNUSED_VARS(ctx, mixed, g, beta, g_raw, ssm_norm, state_in, state_dst, dst, H, T, n_written, eps_l2, eps_rms,
+                     state_cache_base, state_cache_rows, state_cache_row_stride);
+    return false;
+#else
+    if (!mixed || !g || !beta || !g_raw || !ssm_norm || !state_in || !state_dst || !dst ||
+            H < 1 || H > 128 || T < 1 || T > NC_GDP_MAX_T || n_written < 1 || n_written > T ||
+            mixed->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || beta->type != GGML_TYPE_F32 ||
+            g_raw->type != GGML_TYPE_F32 || ssm_norm->type != GGML_TYPE_F32 ||
+            state_in->type != GGML_TYPE_F32 || state_dst->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(mixed) || !ggml_is_contiguous(g) || !ggml_is_contiguous(beta) ||
+            !ggml_is_contiguous(g_raw) || !ggml_is_contiguous(ssm_norm) ||
+            !ggml_is_contiguous(state_in) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const int64_t state_elems = (int64_t) H * 128 * 128;
+    const int64_t expected_mixed = (int64_t) H * (128 + 3 * (128 + 64)) * T;
+    if (ggml_nelements(mixed) != expected_mixed ||
+            ggml_nelements(g) != (int64_t) H * T || ggml_nelements(beta) != (int64_t) 3 * H * T ||
+            ggml_nelements(g_raw) != (int64_t) H * 64 * T || ggml_nelements(ssm_norm) != (int64_t) H * 64 ||
+            ggml_nelements(state_in) != state_elems ||
+            ggml_nelements(dst) != (int64_t) H * 64 * T) {
+        return false;
+    }
+    if (n_written == 1) {
+        if (!ggml_is_contiguous(state_dst) || ggml_nelements(state_dst) != state_elems) {
+            return false;
+        }
+    } else {
+        if (state_dst->ne[0] != state_elems || state_dst->ne[1] != 1 || state_dst->ne[2] != n_written ||
+                state_dst->ne[3] != 1 || state_dst->nb[0] != sizeof(float) ||
+                state_dst->nb[2] % sizeof(float) != 0 ||
+                state_dst->nb[2] < (size_t) state_elems * sizeof(float)) {
+            return false;
+        }
+    }
+    const int64_t state_slot_stride = (n_written > 1) ? (int64_t) (state_dst->nb[2] / sizeof(float)) : 0;
+    const nc_gdp_rms_scratch sc = nc_gdp_get_scratch(ctx.device, ctx.curr_stream_no, ctx.stream());
+    if (sc.head_sq == nullptr) {
+        return false;
+    }
+    auto launch = [&](auto tag) {
+        constexpr int TT = decltype(tag)::value;
+        nemochonk_gdp_rect128x64_r3_kernel<TT><<<dim3((unsigned) H, 4), dim3(32, 4), 0, ctx.stream()>>>(
+            (const float *) mixed->data,
+            (const float *) g->data,
+            (const float *) beta->data,
+            (const float *) g_raw->data,
+            (const float *) ssm_norm->data,
+            (const float *) state_in->data,
+            state_cache_base, state_cache_rows, state_cache_row_stride,
+            (float *) state_dst->data,
+            state_slot_stride,
+            n_written,
+            (float *) dst->data,
+            sc.head_sq, sc.head_cnt,
+            H, eps_l2, eps_rms);
+    };
+    switch (T) {
+        case 1: launch(std::integral_constant<int, 1>{}); break;
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 5: launch(std::integral_constant<int, 5>{}); break;
+        case 6: launch(std::integral_constant<int, 6>{}); break;
+        case 7: launch(std::integral_constant<int, 7>{}); break;
+        case 8: launch(std::integral_constant<int, 8>{}); break;
+        default: return false;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#endif
+}
+
+bool ggml_cuda_op_relu_clamp_sqr(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src,
+        ggml_tensor * dst,
+        float limit) {
+    if (!src || !dst || limit <= 0.0f ||
+            src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(src) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const int64_t ne = ggml_nelements(src);
+    if (ne != ggml_nelements(dst) || ne < 4 || (ne & 3) != 0 ||
+            !nc_hc_aligned16(src->data) || !nc_hc_aligned16(dst->data)) {
+        return false;
+    }
+    const int64_t n_vec4 = ne >> 2;
+    const int64_t blocks = (n_vec4 + 255) / 256;
+    if (blocks > 2147483647LL) {
+        return false;
+    }
+    relu_clamp_sqr_f32_vec4_kernel<<<(unsigned) blocks, 256, 0, ctx.stream()>>>(
+        (const float4 *) src->data,
+        (float4 *) dst->data,
+        (int) n_vec4, limit, 1.0f / limit);
     CUDA_CHECK(cudaGetLastError());
     return true;
 }

@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-mtp-vocab.h"
 #include "llama-vbr-codec.h"
 
 // minimum number of output rows reserved at context creation (covers MTP verification widths);
@@ -2703,7 +2704,7 @@ bool llama_context::mtp_h_stage_init(llama_context * ctx_dft) {
         return false;
     }
     if (ctx_dft->cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP ||
-            ctx_dft->model.arch != LLM_ARCH_QWEN4EXP) {
+            (ctx_dft->model.arch != LLM_ARCH_QWEN4EXP && ctx_dft->model.arch != LLM_ARCH_NEMOCHONK)) {
         return false;
     }
     const uint32_t n_embd_out = model.hparams.n_embd_out();
@@ -2805,7 +2806,7 @@ bool llama_context::set_mtp_h_feed(llama_context * src_ctx, const llama_mtp_h_ov
 
     const uint32_t n_embd_out = model.hparams.n_embd_out();
     if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP ||
-            model.arch != LLM_ARCH_QWEN4EXP ||
+            (model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_NEMOCHONK) ||
             src_ctx == this ||
             n_embd_out == 0 ||
             src_ctx->model.hparams.n_embd_out() != n_embd_out ||
@@ -2853,7 +2854,8 @@ bool llama_context::mtp_preload_h_feed(
         return false;
     }
     const int64_t n_embd_out = (int64_t) model.hparams.n_embd_out();
-    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || model.arch != LLM_ARCH_QWEN4EXP ||
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP ||
+            (model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_NEMOCHONK) ||
             mtp_h_feed_buf == nullptr || mtp_carry_buf == nullptr || mtp_h_feed_backend == nullptr ||
             src_ctx->mtp_h_stage == nullptr || src_ctx->mtp_h_stage_backend == nullptr ||
             n_embd_out <= 0 ||
@@ -5216,7 +5218,8 @@ bool llama_context::set_mtp_draft_chain(bool enable) {
         ggml_tensor * e    = nullptr;
         ggml_tensor * embd = nullptr;
         ggml_tensor * d2t_eff = model.d2t ? model.d2t : (cparams.embeddings_nextn_masked ? model.mtp_draft_vocab.ids : nullptr);
-        if (embd_w && embd_w->buffer && ggml_backend_buffer_is_host(embd_w->buffer) && ggml_is_contiguous(embd_w) &&
+        const bool dynamic_vocab = model.d2t == nullptr && cparams.embeddings_nextn_masked && model.mtp_draft_vocab.supp_cap > 0;
+        if (!dynamic_vocab && embd_w && embd_w->buffer && ggml_backend_buffer_is_host(embd_w->buffer) && ggml_is_contiguous(embd_w) &&
                 ggml_get_type_traits(embd_w->type)->to_float &&
                 d2t_eff && d2t_eff->type == GGML_TYPE_I32 && head_w == model.output) {
             e    = ggml_new_tensor_1d(chain_ctx.get(), GGML_TYPE_F32, embd_w->ne[0]);
@@ -5538,13 +5541,36 @@ bool llama_context::set_adapter_cvec(
                 int32_t   n_embd,
                 int32_t   il_start,
                 int32_t   il_end) {
-    LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d\n", __func__, il_start, il_end);
+    return set_adapter_cvec_ex(data, len, n_embd, 1, il_start, il_end, LLAMA_CVEC_MODE_ADD, 1.0f);
+}
 
-    bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
+bool llama_context::set_adapter_cvec_ex(
+        const float * data,
+        size_t len,
+        int32_t n_embd,
+        int32_t n_dir,
+        int32_t il_start,
+        int32_t il_end,
+        enum llama_cvec_mode mode,
+        float scale) {
+    LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d, n_dir = %d, mode = %d, scale = %.3f\n",
+            __func__, il_start, il_end, n_dir, (int) mode, scale);
+
+    bool res = cvec->apply_ex(model, data, len, n_embd, n_dir, il_start, il_end, mode, scale);
 
     sched_need_reserve = true;
 
     return res;
+}
+
+void llama_context::set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * user_data) {
+    synchronize();
+    cparams.cb_eval           = cb_eval;
+    cparams.cb_eval_user_data = user_data;
+    if (sched) {
+        ggml_backend_sched_set_eval_callback(sched.get(), cb_eval, user_data);
+    }
+    sched_need_reserve        = true;
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -7398,6 +7424,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         }
     }
 
+    if (cvec) {
+        res += cvec->get_n_nodes();
+    }
+
     uint32_t n_sampling_nodes = 0;
     uint32_t n_sampling_nodes_max = 0;
     for (const auto & [seq_id, sampler] : sampling.samplers) {
@@ -7722,6 +7752,8 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.cvec_version =*/ cvec ? cvec->get_version() : 0,
+        /*.has_cb_eval  =*/ cparams.cb_eval != nullptr,
     };
 }
 
@@ -9541,6 +9573,16 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     for (const auto & [buft, size] : model.memory_breakdown()) {
         ret[buft].model += size;
     }
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        // Fixed draft-only bytes: the fit pass strips duplicate model weights
+        // from shared-model probes, so these must not be charged as model bytes.
+        const size_t size = llama_mtp_exl3_draft_vocab_bytes(model);
+        if (size) {
+            auto & mb = ret[ggml_backend_buffer_get_type(model.output->buffer)];
+            mb.context += size;
+            mb.context_fixed += size;
+        }
+    }
     if (memory) {
         for (const auto & [buft, size] : memory->memory_breakdown()) {
             ret[buft].context += size;
@@ -11105,6 +11147,37 @@ int32_t llama_set_adapter_cvec(
     bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end);
 
     return res ? 0 : -1;
+}
+
+int32_t llama_set_adapter_cvec_ex(
+        llama_context * ctx,
+          const float * data,
+               size_t   len,
+              int32_t   n_embd,
+              int32_t   n_dir,
+              int32_t   il_start,
+              int32_t   il_end,
+   enum llama_cvec_mode mode,
+                  float scale) {
+    bool res = ctx->set_adapter_cvec_ex(data, len, n_embd, n_dir, il_start, il_end, mode, scale);
+
+    return res ? 0 : -1;
+}
+
+ggml_backend_sched_eval_callback llama_get_eval_callback(const llama_context * ctx, void ** user_data) {
+    if (user_data) {
+        *user_data = ctx ? ctx->get_cparams().cb_eval_user_data : nullptr;
+    }
+    return ctx ? ctx->get_cparams().cb_eval : nullptr;
+}
+
+void llama_set_eval_callback(
+        llama_context * ctx,
+        ggml_backend_sched_eval_callback cb_eval,
+        void * user_data) {
+    if (ctx) {
+        ctx->set_eval_callback(cb_eval, user_data);
+    }
 }
 
 //

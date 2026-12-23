@@ -58,6 +58,46 @@ bool ggml_cuda_op_ple_conv1d_dw_silu(
         const ggml_tensor * add0 = nullptr,
         const ggml_tensor * add1 = nullptr);
 
+// Fused 3-stream hyper-connection read + RMSNorm + gain multiply:
+//   sum[c, t] = dot(w_read[0..2], streams[0..2, c + t*D])
+//   dst[c, t] = rsqrt(mean_c(sum^2) + eps) * sum[c, t] * norm_w[c]
+bool ggml_cuda_op_nemochonk_hc_read_rms(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_read,
+        const ggml_tensor * streams,
+        const ggml_tensor * norm_w,
+        ggml_tensor * dst,
+        float eps);
+
+// Fused 3-stream hyper-connection write (+ optional fused next read + RMSNorm + gain):
+//   streams_out[s, col] = sum_k mix[k, s] * streams_in[k, col] + w_write[s] * update[col]
+//   if read_dst != nullptr:
+//     v[c, t] = dot(r_w[0..2], streams_out[0..2, c + t*D])
+//     read_dst[c, t] = rsqrt(mean_c(v^2) + eps) * v[c, t] * norm_w[c]
+bool ggml_cuda_op_nemochonk_hc_write(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mix,
+        const ggml_tensor * w_write,
+        const ggml_tensor * streams_in,
+        const ggml_tensor * update,
+        ggml_tensor * streams_out,
+        const ggml_tensor * r_w = nullptr,
+        const ggml_tensor * norm_w = nullptr,
+        ggml_tensor * read_dst = nullptr,
+        float eps = 0.0f,
+        const ggml_tensor * update2 = nullptr,
+        const ggml_tensor * r_w2 = nullptr,
+        const ggml_tensor * norm_w2 = nullptr,
+        ggml_tensor * read_dst2 = nullptr,
+        float eps2 = 0.0f);
+
+// Fused 1-pass relu(limit * tanh(x / limit))^2 elementwise kernel (F32, float4-vectorized).
+bool ggml_cuda_op_relu_clamp_sqr(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src,
+        ggml_tensor * dst,
+        float limit);
+
 // Fused Qwen4 PLE key-norm + dot + signed-sqrt sigmoid gate + value broadcast-mul + conv-norm:
 // Collapses 15 PLE post-GEMV ops into a single 1-pass CTA-per-(stream, token) kernel producing
 // both `dst_gated` ([n_embd, hc, T]) and `dst_norm` ([n_embd, hc, T]).
@@ -75,3 +115,57 @@ bool ggml_cuda_op_ple_gate_norm(
         float scale,
         float clamp_min,
         float clamp_max);
+
+// Fused NemoChonk T = 1..8 GDP conv3 + K-slot state shift + SiLU (reads q_raw, k_raw, v_raw directly;
+// optionally gathers conv state inline from cache_base[cache_rows[0] * cache_row_stride]).
+bool ggml_cuda_op_nemochonk_gdp_conv3_silu(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * q_raw,
+        const ggml_tensor * k_raw,
+        const ggml_tensor * v_raw,
+        const ggml_tensor * state_in,
+        const ggml_tensor * conv_w,
+        ggml_tensor * const * state_outs,
+        const int * state_s_idx,
+        int n_state_slots,
+        ggml_tensor * mixed_out,
+        const float * state_cache_base = nullptr,
+        const int32_t * state_cache_rows = nullptr,
+        int64_t state_cache_row_stride = 0);
+
+// Fused NemoChonk T = 1..8 GDP dual BF16 GEMV for ssm_beta (sigmoid) and ssm_alpha (+ dt_b -> softplus * a [-> clamp]).
+bool ggml_cuda_op_nemochonk_gdp_alpha_beta_bf16(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_beta,
+        const ggml_tensor * w_alpha,
+        const ggml_tensor * x,
+        const ggml_tensor * dt_b,
+        const ggml_tensor * ssm_a,
+        ggml_tensor * beta_out,
+        ggml_tensor * g_out,
+        bool has_clamp,
+        float clamp_min,
+        float clamp_max);
+
+// Fused NemoChonk T = 1..8 rectangular 128x64 r=3 Householder GDP recurrence with K-slot rollback snapshots:
+// reads q/k/v directly from mixed, L2-norms q/k in registers, updates only cols [0..64) of the
+// 128x128 state (halving state DRAM traffic), writes up to n_written snapshot slots, and applies
+// silu(g_raw) -> RMSNorm(64) * ssm_norm. Optionally gathers initial state inline from cache_base[cache_rows[0]].
+bool ggml_cuda_op_nemochonk_gdp_rect128x64_r3(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mixed,
+        const ggml_tensor * g,
+        const ggml_tensor * beta,
+        const ggml_tensor * g_raw,
+        const ggml_tensor * ssm_norm,
+        const ggml_tensor * state_in,
+        ggml_tensor * state_dst,
+        ggml_tensor * dst,
+        int H,
+        int T,
+        int n_written,
+        float eps_l2,
+        float eps_rms,
+        const float * state_cache_base = nullptr,
+        const int32_t * state_cache_rows = nullptr,
+        int64_t state_cache_row_stride = 0);

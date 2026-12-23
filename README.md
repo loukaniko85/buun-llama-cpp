@@ -180,6 +180,22 @@ With `-np 1`, the projector stays on GPU across intervening text until the last 
 
 When combined with auto-fit (no `-c` flag), the server automatically sizes context to leave room for the swap. With a single slot, it also auto-enables `--kv-unified` to avoid splitting the KV cache into separate streams, which doubles usable per-slot context.
 
+## Runtime refusal projection (`--decensor`)
+
+This fork can reduce refusals by projecting learned refusal directions out of the model's
+hidden states during inference. The feature is **off by default** and does not modify the
+model file or require a new quant. Its effect depends on the model.
+
+```sh
+llama-server -m model.gguf --decensor
+```
+
+A bare `--decensor` means `--decensor auto`: it reuses a cached projection map for the model,
+or runs calibration at startup and caches the result for later runs. Use `--decensor-dir DIR`
+to choose the cache directory, or `--decensor /path/to/map.gguf` to load an existing map.
+`--decensor-strength` controls how much of the learned signal is removed (default `1.0`).
+Use `--decensor off` to run without projection.
+
 ## DeepSeek V4 Flash and Qwen3.8 Flash Next — MoE cache
 
 DeepSeek V4 Flash is much larger than a typical consumer-GPU model, but its routed experts can stay
@@ -460,6 +476,11 @@ all your spare VRAM on quality, and keeps a t4 quality floor:
 
 Use explicit `-ct vbr` to open the complete ladder to t1 for maximum context. The fixed-tier codecs
 below are for pinning a specific tier — benchmarking, a fixed budget, or a backend without VBR support.
+
+For a fixed cache, `-ct t4` means `-ctk turbo4 -ctv turbo4`. The aliases
+`t8`, `t4`, `t3`, `t2`, and `t1` map to `turbo8`, `turbo4`, `turbo3_tcq`,
+`turbo2_tcq`, and `turbo1_tcq`, respectively. Use `turbo3` or `turbo2` explicitly
+for the scalar codecs. In `llama-bench`, use the separate `-ctk` and `-ctv` flags.
 
 ### turbo4 (4.125 bpv) -- low divergence, great compression
 

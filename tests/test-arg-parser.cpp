@@ -100,6 +100,21 @@ static void test(void) {
         assert(explicit_unified.kv_unified);
 
         common_params_speculative pure_mtp;
+        auto caps = llama_context_default_params();
+        caps.n_ctx = 2048;
+        caps.n_batch = 128;
+        caps.n_ubatch = 32;
+        pure_mtp.draft.max_ctx = 4096;
+        pure_mtp.draft.n_batch = 256;
+        pure_mtp.draft.n_ubatch = 64;
+        common_speculative_mtp_apply_caps(caps, pure_mtp.draft);
+        assert(caps.n_ctx == 2048 && caps.n_batch == 128 && caps.n_ubatch == 32);
+        pure_mtp.draft.max_ctx = 512;
+        pure_mtp.draft.n_batch = 64;
+        caps.n_ubatch = 0;
+        pure_mtp.draft.n_ubatch = 16;
+        common_speculative_mtp_apply_caps(caps, pure_mtp.draft);
+        assert(caps.n_ctx == 512 && caps.n_batch == 64 && caps.n_ubatch == 16);
         pure_mtp.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
         pure_mtp.draft.ctx_dft = reinterpret_cast<llama_context *>(uintptr_t(1));
         assert(common_speculative_mtp_context_available(pure_mtp));
@@ -815,6 +830,26 @@ static void test(void) {
         assert(!mixed_explicit_k.vbr_enabled());
 
         // A concrete cache type opts out of the implicit VBR default.
+        for (const auto & [name, type] : std::vector<std::pair<std::string, ggml_type>>{
+                {"t8", GGML_TYPE_TURBO8_0}, {"T4", GGML_TYPE_TURBO4_0},
+                {"t3", GGML_TYPE_TURBO3_TCQ}, {"t2", GGML_TYPE_TURBO2_TCQ},
+                {"t1", GGML_TYPE_TURBO1_TCQ}, {"turbo3", GGML_TYPE_TURBO3_0},
+                {"turbo2", GGML_TYPE_TURBO2_0}}) {
+            common_params fixed;
+            argv = {"binary_name", "-m", "model.gguf", "-ct", name, "-ctkd", name, "-ctvd", name};
+            assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), fixed, LLAMA_EXAMPLE_COMMON));
+            assert(fixed.cache_type_k == type && fixed.cache_type_v == type && !fixed.vbr_enabled());
+            assert(fixed.speculative.draft.cache_type_k == type && fixed.speculative.draft.cache_type_v == type);
+        }
+        common_params mixed_fixed;
+        argv = {"binary_name", "-m", "model.gguf", "-ctk", "t8", "-ctv", "t4"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), mixed_fixed, LLAMA_EXAMPLE_COMMON));
+        assert(mixed_fixed.cache_type_k == GGML_TYPE_TURBO8_0 && mixed_fixed.cache_type_v == GGML_TYPE_TURBO4_0);
+        assert(!mixed_fixed.vbr_enabled());
+        for (const char * invalid : {"t5", "4", "vbr"}) {
+            assert(common_kv_cache_type_from_name(invalid) == GGML_TYPE_COUNT);
+        }
+
         common_params vbr_opt_out;
         argv = {"binary_name", "-m", "model.gguf", "-ct", "f16"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), vbr_opt_out, LLAMA_EXAMPLE_COMMON));

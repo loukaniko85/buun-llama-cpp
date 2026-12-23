@@ -150,10 +150,7 @@ bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
     // Try removing from the recurrent cache first since a bounded rollback may
     // be rejected without mutation. Keep the attention and recurrent children
     // on the same timeline when that happens.
-    if (!mem_recr->seq_rm(seq_id, p0, p1)) {
-        return false;
-    }
-    return mem_attn->seq_rm(seq_id, p0, p1);
+    return mem_recr->seq_rm(seq_id, p0, p1) && mem_attn->seq_rm(seq_id, p0, p1);
 }
 
 bool llama_memory_hybrid::seq_rm_attn(

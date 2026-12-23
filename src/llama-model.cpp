@@ -2412,6 +2412,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (!layer.wqkv_gate_s && layer.wqkv_gate) {
                 layer.wqkv_gate_s = load_weight_scale(tn(LLM_TENSOR_ATTN_GATE, "scale", i), layer.wqkv_gate);
             }
+            if (!layer.wg_s && layer.wg) {
+                layer.wg_s = load_weight_scale(tn(LLM_TENSOR_ATTN_GATE, "scale", i), layer.wg);
+            }
 
             // MLA low-rank projections (EXL3; DeepSeek-V4 presets wq_a_s/wq_b_s
             // via its own block-FP8 path, so the guard leaves those untouched)
@@ -2449,6 +2452,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (!layer.ffn_up_shexp_s && layer.ffn_up_shexp) {
                 layer.ffn_up_shexp_s = load_weight_scale(
                     tn(LLM_TENSOR_FFN_UP_SHEXP, "scale", i), layer.ffn_up_shexp);
+            }
+            if (!layer.ffn_latent_down_s && layer.ffn_latent_down) {
+                layer.ffn_latent_down_s = load_weight_scale(
+                    tn(LLM_TENSOR_FFN_LATENT_DOWN, "scale", i), layer.ffn_latent_down);
+            }
+            if (!layer.ffn_latent_up_s && layer.ffn_latent_up) {
+                layer.ffn_latent_up_s = load_weight_scale(
+                    tn(LLM_TENSOR_FFN_LATENT_UP, "scale", i), layer.ffn_latent_up);
             }
 
             // MoE expert weight scales (per-expert, shape {n_expert})
@@ -2530,6 +2541,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             validate_weight_scale(layer.wo, layer.wo_s);
             validate_weight_scale(layer.wqkv, layer.wqkv_s);
             validate_weight_scale(layer.wqkv_gate, layer.wqkv_gate_s);
+            validate_weight_scale(layer.wg, layer.wg_s);
+            validate_weight_scale(layer.ffn_latent_down, layer.ffn_latent_down_s);
+            validate_weight_scale(layer.ffn_latent_up, layer.ffn_latent_up_s);
             validate_weight_scale(layer.ffn_gate, layer.ffn_gate_s);
             validate_weight_scale(layer.ffn_down, layer.ffn_down_s);
             validate_weight_scale(layer.ffn_up, layer.ffn_up_s);
@@ -2569,6 +2583,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             if (!layer.wqkv_gate_in_s && layer.wqkv_gate) {
                 layer.wqkv_gate_in_s = create_input_scale(tn(LLM_TENSOR_ATTN_GATE, "input_scale", i), layer.wqkv_gate);
+            }
+            if (!layer.wg_in_s && layer.wg) {
+                layer.wg_in_s = create_input_scale(tn(LLM_TENSOR_ATTN_GATE, "input_scale", i), layer.wg);
+            }
+            if (!layer.ffn_latent_down_in_s && layer.ffn_latent_down) {
+                layer.ffn_latent_down_in_s = create_input_scale(tn(LLM_TENSOR_FFN_LATENT_DOWN, "input_scale", i), layer.ffn_latent_down);
+            }
+            if (!layer.ffn_latent_up_in_s && layer.ffn_latent_up) {
+                layer.ffn_latent_up_in_s = create_input_scale(tn(LLM_TENSOR_FFN_LATENT_UP, "input_scale", i), layer.ffn_latent_up);
             }
             if (!layer.wq_a_in_s && layer.wq_a) {
                 layer.wq_a_in_s = create_input_scale(tn(LLM_TENSOR_ATTN_Q_A, "input_scale", i), layer.wq_a);
@@ -2650,8 +2673,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (!fc_in_s) fc_in_s = create_input_scale(tn(LLM_TENSOR_FC, "input_scale"), fc);
             validate_weight_scale(fc, fc_s);
         }
-        // output scales
-        if (output && (output->type == GGML_TYPE_NVFP4 || output->type == GGML_TYPE_F8_E4M3 ||
+        // output scales (when output is borrowed from model_shared, inherit its scales directly
+        // instead of probing the sidecar file; llama_model_share_tensors later attaches transforms)
+        if (ml.model_shared && output != nullptr && output == ml.model_shared->output) {
+            output_s    = ml.model_shared->output_s;
+            output_in_s = ml.model_shared->output_in_s;
+        } else if (output && (output->type == GGML_TYPE_NVFP4 || output->type == GGML_TYPE_F8_E4M3 ||
                        output->type == GGML_TYPE_I8 ||
                        ggml_type_is_exl3(output->type))) {
             // weight scale
@@ -3602,7 +3629,7 @@ bool llama_model::supports_classic_vbr() const {
 }
 
 bool llama_model::supports_mtp_draft_chain() const {
-    return (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT) &&
+    return (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_NEMOCHONK) &&
             split_mode() != LLAMA_SPLIT_MODE_TENSOR && hparams.n_layer_nextn == 1;
 }
 
@@ -5423,11 +5450,11 @@ bool llama_model_dspark_has_markov_head(const llama_model * model) {
 }
 
 bool llama_model_dspark_has_dflare(const llama_model * model) {
-    return model->dspark_fuse_weight != nullptr;
+    return model->dspark_fuse_weight != nullptr || model->dspark_markov_ctx_mix != nullptr;
 }
 
 bool llama_model_dspark_has_rnn_markov(const llama_model * model) {
-    return model->dspark_rnn_proj_state != nullptr;
+    return model->dspark_rnn_proj_state != nullptr || model->dspark_joint_proj != nullptr;
 }
 
 extern "C" LLAMA_API bool llama_model_dflash2_has_selector(const llama_model * model) {
@@ -6174,6 +6201,24 @@ uint64_t llama_model_n_lookup_params(const llama_model * model) {
         }
     }
     return n;
+}
+
+bool llama_model_has_offloadable_tok_embd(const llama_model * model) {
+    if (!model || !model->tok_embd || !model->output) {
+        return false;
+    }
+    const ggml_tensor * embd = model->tok_embd->view_src ? model->tok_embd->view_src : model->tok_embd;
+    const ggml_tensor * out  = model->output->view_src   ? model->output->view_src   : model->output;
+    if (embd == out || strcmp(embd->name, "token_embd.weight") != 0 || strcmp(out->name, embd->name) == 0) {
+        return false;
+    }
+    if (!embd->buffer || ggml_backend_buffer_is_host(embd->buffer)) {
+        return false;
+    }
+    if (ggml_type_is_exl3(embd->type)) {
+        return false;
+    }
+    return true;
 }
 
 bool llama_model_largest_block_weight(

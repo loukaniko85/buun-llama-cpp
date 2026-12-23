@@ -310,12 +310,30 @@ server_slot_runtime_identity server_slot_runtime_identity_from_owner_receipts(
     if (has_mmproj) {
         family_compatible = false;
     }
+    const auto write_f32 = [&](float value) {
+        uint32_t bits = 0;
+        static_assert(sizeof(bits) == sizeof(value));
+        std::memcpy(&bits, &value, sizeof(bits));
+        writer.u32(bits);
+    };
     writer.u32(uint32_t(params.control_vectors.size()));
     if (!params.control_vectors.empty()) {
         family_compatible = family_compatible &&
             params.control_vector_applied_digest_valid;
         writer.bytes(params.control_vector_applied_digest.data(),
                      params.control_vector_applied_digest.size());
+    }
+    if (params.control_vector_mode != LLAMA_CVEC_MODE_ADD) {
+        writer.u32(uint32_t(params.control_vector_mode));
+    }
+    if (params.control_vectors.empty() && !params.decensor_spec.empty() && params.decensor_strength != 0.0f) {
+        static constexpr char decensor_tag[] = "decensor-v2";
+        writer.string(decensor_tag, sizeof(decensor_tag) - 1);
+        writer.string(params.decensor_spec.data(), params.decensor_spec.size());
+        write_f32(params.decensor_strength);
+        writer.u32(params.control_vector_applied_digest_valid);
+        writer.bytes(params.control_vector_applied_digest.data(), params.control_vector_applied_digest.size());
+        family_compatible = family_compatible && params.control_vector_applied_digest_valid;
     }
     writer.u32(uint32_t(params.control_vector_layer_start));
     writer.u32(uint32_t(params.control_vector_layer_end));
@@ -325,12 +343,6 @@ server_slot_runtime_identity server_slot_runtime_identity_from_owner_receipts(
     // loaded adapter content identity and scale at save/restore time.
     writer.u32(model ? uint32_t(llama_vocab_n_tokens(
         llama_model_get_vocab(model))) : 0);
-    const auto write_f32 = [&](float value) {
-        uint32_t bits = 0;
-        static_assert(sizeof(bits) == sizeof(value));
-        std::memcpy(&bits, &value, sizeof(bits));
-        writer.u32(bits);
-    };
     writer.u32(runtime_geometry.n_ctx);
     writer.u32(runtime_geometry.n_ctx_seq);
     writer.u32(uint32_t(params.grp_attn_n));
@@ -419,6 +431,20 @@ server_slot_runtime_identity server_resume_key_build(
         writer.bytes(params.control_vector_applied_digest.data(),
                      params.control_vector_applied_digest.size());
         writer.u32(uint32_t(params.control_vector_layer_start));
+        writer.u32(uint32_t(params.control_vector_layer_end));
+    }
+    if (params.control_vector_mode != LLAMA_CVEC_MODE_ADD) {
+        writer.u32(uint32_t(params.control_vector_mode));
+    }
+    if (params.control_vectors.empty() && !params.decensor_spec.empty() && params.decensor_strength != 0.0f) {
+        static constexpr char decensor_tag[] = "decensor-v2";
+        writer.string(decensor_tag, sizeof(decensor_tag) - 1);
+        writer.string(params.decensor_spec.data(), params.decensor_spec.size());
+        write_f32(params.decensor_strength);
+        writer.u32(uint32_t(params.control_vector_layer_start));
+        writer.u32(params.control_vector_applied_digest_valid);
+        writer.bytes(params.control_vector_applied_digest.data(), params.control_vector_applied_digest.size());
+        valid = valid && params.control_vector_applied_digest_valid;
         writer.u32(uint32_t(params.control_vector_layer_end));
     }
     writer.u32(params.swa_full ? 1u : 0u);
@@ -8756,6 +8782,7 @@ private:
         cparams.n_seq_max     = mtp_context.n_seq_max;
         cparams.kv_unified    = mtp_context.kv_unified;
         cparams.ctx_type      = LLAMA_CONTEXT_TYPE_MTP;
+        common_speculative_mtp_apply_caps(cparams, params_base.speculative.draft);
         cparams.type_k        = params_base.speculative.draft.cache_type_k;
         cparams.type_v        = params_base.speculative.draft.cache_type_v;
         cparams.n_rs_seq      = 0;
@@ -9845,6 +9872,17 @@ private:
         // The post-load resolver remains as a safety net for non-server callers.
         const bool preflight_dflash2 = server_preflight_dflash2(params_base);
 
+        if (params_base.mmproj_from_model && !params_base.no_mmproj &&
+                params_base.mmproj.path.empty() && !params_base.model.path.empty()) {
+            if (mtmd_safetensors_has_vision(params_base.model.path.c_str())) {
+                params_base.mmproj.path = params_base.model.path;
+                SRV_INF("using embedded safetensors vision tower from '%s'\n", params_base.model.path.c_str());
+            } else {
+                SRV_WRN("--mmproj specified without a file, but '%s' has no embedded safetensors vision tower; continuing without vision\n",
+                        params_base.model.path.c_str());
+            }
+        }
+
         const bool has_mmproj = !params_base.mmproj.path.empty();
         const bool has_draft = params_base.speculative.has_dft();
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
@@ -10180,9 +10218,10 @@ private:
                 cparams_mtp.n_seq_max  = mtp_context.n_seq_max;
                 cparams_mtp.kv_unified = mtp_context.kv_unified;
                 cparams_mtp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+                common_speculative_mtp_apply_caps(cparams_mtp, params_base.speculative.draft);
                 cparams_mtp.n_rs_seq = 0;
                 cparams_mtp.n_outputs_max = n_parallel_user;
-                const common_fit_extra_model extra {
+                common_fit_extra_model extra {
                     params_mtp.model.path.c_str(),
                     &mparams_mtp,
                     &cparams_mtp,
@@ -10191,6 +10230,7 @@ private:
                     params_base.speculative.draft.n_ctx > 0
                         ? (uint32_t) params_base.speculative.draft.n_ctx : 0,
                 };
+                extra.max_n_ctx = uint32_t(params_base.speculative.draft.max_ctx);
 
                 const auto fit_status = common_fit_params(
                         params_fit.model.path.c_str(), &mparams_fit, &cparams_fit,
@@ -10214,7 +10254,7 @@ private:
                     cparams_fit.n_ctx, n_streams_fit,
                     params_base.speculative.draft.n_ctx <= 0,
                     params_base.speculative.draft.n_ctx > 0
-                        ? (uint32_t) params_base.speculative.draft.n_ctx : 0);
+                        ? (uint32_t) params_base.speculative.draft.n_ctx : 0, extra.max_n_ctx);
 
                 const bool load_mtp = mparams_mtp.load_mtp;
                 mparams_mtp = mparams_fit;
@@ -10723,6 +10763,7 @@ private:
                 cparams.n_seq_max  = mtp_context.n_seq_max;
                 cparams.kv_unified = mtp_context.kv_unified;
                 cparams.ctx_type   = LLAMA_CONTEXT_TYPE_MTP;
+                common_speculative_mtp_apply_caps(cparams, params_base.speculative.draft);
                 cparams.n_rs_seq   = 0;
                 cparams.ctx_other  = ctx_tgt;
                 ctx_dft.reset(llama_init_from_model(model_dft.get(), cparams));
@@ -20157,7 +20198,8 @@ private:
 
         llama_batch batch_view;
         int32_t off_next = 0;
-        int32_t n_batch = llama_n_batch(ctx_tgt);
+        const int32_t decode_limit = speculative_batch_limit();
+        int32_t n_batch = decode_limit;
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = std::min(n_batch, batch.size() - off);
             try {
@@ -20175,7 +20217,7 @@ private:
                     off_next = off + n_tokens;
 
                     // on successful decode, restore the original batch size
-                    n_batch = llama_n_batch(ctx_tgt);
+                    n_batch = decode_limit;
                 } else {
                     // try again with the updated n_batch
                     continue;
@@ -20600,6 +20642,9 @@ private:
                             if (expansion_action == server_recurrent_speculation_action::backup_ready) {
                                 const llama_seq_id seq_backup = slot.id + n_parallel_user;
                                 auto * mem = llama_get_memory(ctx_tgt);
+                                // Wait for any in-flight async target decode (e.g. non-logits batch_reeval)
+                                // before copy_cell() reads recurrent state on its separate backend stream.
+                                llama_synchronize(ctx_tgt);
                                 const bool backup_cleared = server_cache_transient_seq_rm_impl(
                                     mem, seq_backup, -1, -1);
                                 // Arm rollback only after both cleanup and copy succeed. Non-RS
@@ -20649,7 +20694,7 @@ private:
         });
 
         // process in chunks of params.n_batch
-        int32_t n_batch  = llama_n_batch(ctx_tgt);
+        int32_t n_batch  = speculative_batch_limit();
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
 
         // track how many TG tokens are in the batch vs total, to detect
@@ -23025,6 +23070,17 @@ private:
         return true;
     }
 
+    int32_t speculative_batch_limit() const {
+        uint32_t limit = llama_n_batch(ctx_tgt);
+        const auto & sp = params_base.speculative;
+        if (spec && common_speculative_mtp_context_available(sp) &&
+                (sp.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP) ||
+                 sp.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE))) {
+            limit = std::min(limit, llama_n_batch(sp.draft.ctx_mtp ? sp.draft.ctx_mtp : sp.draft.ctx_dft));
+        }
+        return int32_t(limit);
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off, llama_batch & batch_view) {
@@ -23909,6 +23965,7 @@ private:
                         // Non-RS recurrent state cannot trim a rejected suffix in place.
                         // Free the known destination first so restoring a known-good
                         // backup does not require a third cell in a full live+backup pool.
+                        llama_synchronize(ctx_tgt);
                         const bool live_removed = server_cache_transient_seq_rm_impl(
                             mem, slot.id, -1, -1);
                         if (!live_removed ||
@@ -25034,6 +25091,22 @@ server_slot_frontier_logits_for_test() {
         };
         const auto initial_identity =
             test_runtime_identity(model_receipt, true);
+        {
+            const auto off_key = server_resume_key_build(nullptr, identity_params);
+            identity_params.decensor_spec = "auto";
+            identity_params.control_vector_applied_digest_valid = true;
+            const auto first = test_runtime_identity(model_receipt, true);
+            const auto first_key = server_resume_key_build(nullptr, identity_params);
+            identity_params.control_vector_applied_digest[0] ^= 1;
+            const auto second = test_runtime_identity(model_receipt, true);
+            const auto second_key = server_resume_key_build(nullptr, identity_params);
+            identity_params.decensor_strength = 0.0f;
+            result.projection_content_isolated = first.digest != second.digest &&
+                first_key.digest != second_key.digest && first.digest != initial_identity.digest &&
+                test_runtime_identity(model_receipt, true).digest == initial_identity.digest &&
+                server_resume_key_build(nullptr, identity_params).digest == off_key.digest;
+            identity_params = common_params{};
+        }
         identity_params.model.path = "renamed-and-requantized.gguf";
         const auto nonsemantic_identity =
             test_runtime_identity(model_receipt, true);

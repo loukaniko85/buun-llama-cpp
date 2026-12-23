@@ -32,6 +32,7 @@ struct common_arg {
     bool is_spec = false; // is current arg a speculative decoding param?
     bool is_preset_only = false; // is current arg preset-only (not treated as CLI arg)
     bool is_hidden = false; // omit from --help / shell completion (arg stays functional; for internal/harness flags)
+    bool optional_value = false; // string arg may be passed bare (next token is absent or another option)
     void (*handler_void)   (common_params & params) = nullptr;
     void (*handler_string) (common_params & params, const std::string &) = nullptr;
     void (*handler_str_str)(common_params & params, const std::string &, const std::string &) = nullptr;
@@ -83,6 +84,7 @@ struct common_arg {
     common_arg & set_spec();
     common_arg & set_preset_only();
     common_arg & set_hidden();
+    common_arg & set_optional_value();
     bool in_example(enum llama_example ex);
     bool is_exclude(enum llama_example ex);
     bool get_value_from_env(std::string & output) const;
@@ -131,6 +133,10 @@ struct common_params_context {
 // TODO: this function can load ggml backend (by calling llama_support_rpc)
 //       this is a side-effect that should be avoided
 bool common_params_parse(int argc, char ** argv, common_params & params, llama_example ex, void(*print_usage)(int, char **) = nullptr);
+
+// Concrete K/V cache types only. VBR is a policy, not a ggml type.
+// Returns GGML_TYPE_COUNT for unknown names.
+ggml_type common_kv_cache_type_from_name(const std::string & name);
 
 // load all backends and print the list of available (non-CPU) devices to stdout
 void common_print_available_devices();

@@ -120,6 +120,11 @@ common_arg & common_arg::set_hidden() {
     return *this;
 }
 
+common_arg & common_arg::set_optional_value() {
+    optional_value = true;
+    return *this;
+}
+
 bool common_arg::in_example(enum llama_example ex) {
     return examples.find(ex) != examples.end();
 }
@@ -364,10 +369,9 @@ static ggml_type kv_cache_type_from_str(const std::string & s_raw, bool allow_vb
         return GGML_TYPE_TURBO3_TCQ;
     }
 
-    for (const auto & type : kv_cache_types) {
-        if (ggml_type_name(type) == s) {
-            return type;
-        }
+    const ggml_type type = common_kv_cache_type_from_name(s);
+    if (type != GGML_TYPE_COUNT) {
+        return type;
     }
     throw std::runtime_error("Unsupported cache type: " + s);
 }
@@ -380,6 +384,7 @@ static std::string get_all_kv_cache_types(bool include_vbr = true) {
     if (include_vbr) {
         msg << ", vbr";
     }
+    msg << " (Turbo tier aliases: t8, t4, t3, t2, t1)";
     return msg.str();
 }
 
@@ -457,6 +462,22 @@ static bool common_vbr_budget_to_type(
         return true;
     }
     return false;
+}
+
+ggml_type common_kv_cache_type_from_name(const std::string & name) {
+    const std::string s = common_vbr_lower(name);
+    for (const auto type : kv_cache_types) {
+        if (s == ggml_type_name(type)) {
+            return type;
+        }
+    }
+    // Use the same Turbo tier names as --vbr-entry, but not numeric VBR budgets.
+    ggml_type type;
+    const char * tier;
+    if (!s.empty() && s.front() == 't' && common_vbr_budget_to_type(s, LLAMA_VBR_CODEC_TURBO, type, tier)) {
+        return type;
+    }
+    return GGML_TYPE_COUNT;
 }
 
 ggml_type common_vbr_entry_type(const std::string & entry, llama_vbr_codec codec) {
@@ -1671,7 +1692,26 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     continue;
                 }
 
-                // arg with single value
+                // arg with single value (or optional value when next token is missing or another option)
+                if (opt.optional_value && opt.handler_string) {
+                    bool has_val = false;
+                    if (i + 1 < argc) {
+                        std::string next = argv[i + 1];
+                        std::string next_norm = next;
+                        if (next_norm.compare(0, arg_prefix.size(), arg_prefix) == 0) {
+                            std::replace(next_norm.begin(), next_norm.end(), '_', '-');
+                        }
+                        if (!next.empty() && next[0] != '-' && arg_to_options.find(next_norm) == arg_to_options.end()) {
+                            has_val = true;
+                        }
+                    }
+                    if (has_val) {
+                        opt.handler_string(params, argv[++i]);
+                    } else {
+                        opt.handler_string(params, "");
+                    }
+                    continue;
+                }
                 check_arg(i);
                 std::string val = argv[++i];
                 if (opt.handler_int) {
@@ -2083,9 +2123,24 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
             val = is_neg ? "0" : "1";
         }
         if (opt.value_hint != nullptr) {
-            // arg with single value
-            check_arg(i);
-            val = argv[++i];
+            if (opt.optional_value) {
+                bool has_val = false;
+                if (i + 1 < argc) {
+                    std::string next = argv[i + 1];
+                    std::string next_norm = next;
+                    if (next_norm.compare(0, arg_prefix.size(), arg_prefix) == 0) {
+                        std::replace(next_norm.begin(), next_norm.end(), '_', '-');
+                    }
+                    if (!next.empty() && next[0] != '-' && arg_to_options.find(next_norm) == arg_to_options.end()) {
+                        has_val = true;
+                    }
+                }
+                val = has_val ? argv[++i] : "";
+            } else {
+                // arg with single value
+                check_arg(i);
+                val = argv[++i];
+            }
         }
         if (opt.value_hint_2 != nullptr) {
             // TODO: support arg with 2 values
@@ -3647,13 +3702,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CONT_BATCHING"));
     add_opt(common_arg(
-        {"-mm", "--mmproj"}, "FILE",
-        "path to a multimodal projector file. see tools/mtmd/README.md\n"
+        {"-mm", "--mmproj"}, "[FILE]",
+        "path to a multimodal projector file (or omit FILE to use the embedded vision tower in -m safetensors if present). see tools/mtmd/README.md\n"
         "note: if -hf is used, this argument can be omitted",
         [](common_params & params, const std::string & value) {
-            params.mmproj.path = value;
+            if (value.empty()) {
+                params.mmproj.path.clear();
+                params.mmproj_from_model = true;
+                params.no_mmproj = false;
+            } else {
+                params.mmproj.path = value;
+                params.mmproj_from_model = false;
+            }
         }
-    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ"));
+    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ").set_optional_value());
     add_opt(common_arg(
         {"-mmu", "--mmproj-url"}, "URL",
         "URL to a multimodal projector file. see tools/mtmd/README.md",
@@ -4238,6 +4300,56 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & start, const std::string & end) {
             params.control_vector_layer_start = std::stoi(start);
             params.control_vector_layer_end = std::stoi(end);
+        }
+    ));
+    add_opt(common_arg(
+        {"--cvec-mode", "--control-vector-mode"}, "{add,project,project-pos}",
+        "control vector application mode: add (default, x <- x + v), project (orthogonal projection, x <- x - s * sum_j (x.d_j) d_j), or project-pos (positive half-space projection, x <- x - s * sum_j max(0, x.d_j) d_j)",
+        [](common_params & params, const std::string & value) {
+            if (value == "add") {
+                params.control_vector_mode = LLAMA_CVEC_MODE_ADD;
+            } else if (value == "project") {
+                params.control_vector_mode = LLAMA_CVEC_MODE_PROJECT;
+            } else if (value == "project-pos") {
+                params.control_vector_mode = LLAMA_CVEC_MODE_PROJECT_POS;
+            } else {
+                throw std::invalid_argument("control-vector-mode must be one of: add, project, project-pos");
+            }
+        }
+    ));
+    {
+        common_arg decensor_opt(
+            {"--decensor", "--auto-decensor"}, "[auto|off|pull[:FAMILY]|hf:REPO:FILE|PATH.gguf]",
+            "runtime orthogonal-projection refusal removal (default: off; bare --decensor = auto, extracts once & caches to disk)",
+            [](common_params & params, const std::string & value) {
+                if (value == "off" || value == "none" || value == "0" || value == "false") {
+                    params.decensor_spec.clear();
+                } else {
+                    params.decensor_spec = value.empty() ? "auto" : value;
+                }
+            }
+        );
+        add_opt(decensor_opt.set_env("LLAMA_ARG_DECENSOR").set_optional_value());
+    }
+    add_opt(common_arg(
+        {"--decensor-dir", "--auto-decensor-dir"}, "DIR",
+        "directory for cached --decensor maps (default: platform cache dir or LLAMA_DECENSOR_CACHE)",
+        [](common_params & params, const std::string & value) {
+            params.decensor_dir = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--decensor-repo"}, "REPO",
+        "Hugging Face repo (owner/repo) for --decensor pull (default: LLAMA_DECENSOR_REPO)",
+        [](common_params & params, const std::string & value) {
+            params.decensor_repo = value;
+        }
+    ).set_env("LLAMA_DECENSOR_REPO"));
+    add_opt(common_arg(
+        {"--decensor-strength", "--auto-decensor-strength"}, "SCALE",
+        "linear projection strength for --decensor (default: 1.0)",
+        [](common_params & params, const std::string & value) {
+            params.decensor_strength = std::stof(value);
         }
     ));
     add_opt(common_arg(
@@ -5518,6 +5630,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.n_min_adaptive = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MIN_ADAPTIVE"));
+    add_opt(common_arg(
+        {"--spec-draft-max-ctx"}, "N",
+        string_format("cap draft context size; 0 = no cap, use full ctx (default: %d)", params.speculative.draft.max_ctx),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.max_ctx = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_MAX_CTX"));
+    add_opt(common_arg(
+        {"--spec-draft-n-ubatch"}, "N",
+        string_format("cap draft ubatch size; 0 = use target value (default: %d)", params.speculative.draft.n_ubatch),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.n_ubatch = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
+    add_opt(common_arg(
+        {"--spec-draft-n-batch"}, "N",
+        string_format("cap draft batch size; 0 = use target value (default: %d)", params.speculative.draft.n_batch),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.n_batch = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_N_BATCH"));
     add_opt(common_arg(
         {"--spec-mtp-vocab-size"}, "N",
         string_format("Qwen-27B MTP draft vocabulary; 0 disables, 32768 and 65536 select a trim size (default: %u)",

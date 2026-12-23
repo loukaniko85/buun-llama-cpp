@@ -306,6 +306,8 @@ struct llama_layer {
     struct ggml_tensor * wo        = nullptr;
     struct ggml_tensor * wqkv      = nullptr;
     struct ggml_tensor * wg        = nullptr;
+    struct ggml_tensor * wg_s      = nullptr;
+    struct ggml_tensor * wg_in_s   = nullptr;
     struct ggml_tensor * wq_a      = nullptr;
     struct ggml_tensor * wq_b      = nullptr;
     struct ggml_tensor * wkv_a_mqa = nullptr;
@@ -374,8 +376,12 @@ struct llama_layer {
     struct ggml_tensor * ffn_up_exps_s     = nullptr;
 
     // ff MoE latent proj
-    struct ggml_tensor * ffn_latent_down = nullptr;
-    struct ggml_tensor * ffn_latent_up   = nullptr;
+    struct ggml_tensor * ffn_latent_down      = nullptr;
+    struct ggml_tensor * ffn_latent_down_s    = nullptr;
+    struct ggml_tensor * ffn_latent_down_in_s = nullptr;
+    struct ggml_tensor * ffn_latent_up        = nullptr;
+    struct ggml_tensor * ffn_latent_up_s      = nullptr;
+    struct ggml_tensor * ffn_latent_up_in_s   = nullptr;
 
     // ff shared expert (shexp)
     struct ggml_tensor * ffn_gate_inp_shexp = nullptr;
@@ -708,6 +714,7 @@ struct llama_layer {
 
     // Inkling-2 DSpark per-layer DFlare + separate context KV projections
     struct ggml_tensor * dflare_norm      = nullptr;
+    struct ggml_tensor * dspark_ctx_mix   = nullptr;
     struct ggml_tensor * wk_ctx           = nullptr;
     struct ggml_tensor * wv_ctx           = nullptr;
     struct ggml_tensor * attn_k_norm_ctx  = nullptr;
@@ -849,7 +856,9 @@ struct llama_model {
         struct ggml_tensor * ids         = nullptr;
         struct ggml_tensor * compact     = nullptr;
         struct ggml_tensor * scratch_ids = nullptr; // [2 * supp_cap] I32 (src_rows | dst_slots)
-        const struct ggml_tensor * src_output = nullptr;
+        const struct ggml_tensor * src_output      = nullptr;
+        const struct ggml_tensor * src_output_s    = nullptr;
+        const struct ggml_tensor * src_output_in_s = nullptr;
         ggml_backend_dev_t   dev         = nullptr;
         int64_t              supp_offset = 0;
         int64_t              supp_cap    = 0;
@@ -870,6 +879,9 @@ struct llama_model {
     // Inkling-2 DSpark (DFlare + recurrent rnn_hidden Markov head)
     struct ggml_tensor * dspark_fuse_weight        = nullptr; // [n_taps, n_layers+1] F32 (pre-softmaxed alpha)
     struct ggml_tensor * dspark_mask_embed         = nullptr; // [n_embd]
+    struct ggml_tensor * dspark_markov_ctx_mix     = nullptr;
+    struct ggml_tensor * dspark_joint_proj         = nullptr;
+    struct ggml_tensor * dspark_markov_w2_b        = nullptr;
     struct ggml_tensor * dspark_markov_dflare_norm = nullptr; // [n_embd]
     struct ggml_tensor * dspark_rnn_proj_state     = nullptr; // [2*rank, 3*rank]
     struct ggml_tensor * dspark_rnn_proj_ctx       = nullptr; // [2*n_embd, 3*rank]

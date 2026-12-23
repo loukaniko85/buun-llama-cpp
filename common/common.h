@@ -348,6 +348,9 @@ struct common_params_speculative_draft {
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
     int32_t n_min_adaptive = 1; // minimum adaptive MTP draft depth (--spec-type draft-mtp-adaptive)
     bool n_max_set = false; // true when the user explicitly overrides the draft depth
+    int32_t max_ctx = 0; // cap draft n_ctx (0 = no cap)
+    int32_t n_ubatch = 0; // cap draft n_ubatch (0 = use target value)
+    int32_t n_batch = 0; // cap draft n_batch (0 = use target value)
 
     // Qwen-27B MTP-only sidecars: 32768 enables the experimental public
     // balanced FR-Spec map; 0 keeps the full vocabulary (default).
@@ -717,6 +720,11 @@ struct common_params {
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
     int32_t control_vector_layer_start = -1; // layer range for control vector
     int32_t control_vector_layer_end   = -1; // layer range for control vector
+    enum llama_cvec_mode control_vector_mode = LLAMA_CVEC_MODE_ADD;
+    std::string decensor_spec;                  // "", "auto", "pull[:family]", "hf:repo:file", or "<path.gguf>"
+    std::string decensor_dir;                   // optional cache directory override for --decensor
+    std::string decensor_repo;                  // optional HF repo (owner/repo) for --decensor pull
+    float       decensor_strength      = 1.0f;  // linear projection strength for --decensor
     std::array<uint8_t, 32> control_vector_applied_digest = {};
     bool control_vector_applied_digest_valid = false;
     bool    offline                    = false;
@@ -866,6 +874,7 @@ struct common_params {
 
     // multimodal models (see tools/mtmd)
     struct common_params_model mmproj;
+    bool mmproj_from_model = false;             // bare --mmproj: use embedded vision tower from -m safetensors if present
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
     bool mmproj_gpu_swap = false;               // swap MTP↔mmproj VRAM on vision requests
@@ -1598,8 +1607,10 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
 
 struct common_control_vector_data {
     int n_embd;
+    int n_dir = 1;
+    float scale = 1.0f;
 
-    // stores data for layers [1, n_layer] where n_layer = data.size() / n_embd
+    // stores data for layers [1, n_layer] where n_layer = data.size() / (n_embd * n_dir)
     std::vector<float> data;
     std::array<uint8_t, 32> applied_digest = {};
     bool applied_digest_valid = false;
@@ -1611,9 +1622,18 @@ struct common_control_vector_load_info {
     std::string fname;
 };
 
-// Load control vectors, scale each by strength, and add them together.
-// On error, returns {-1, empty}
-common_control_vector_data common_control_vector_load(const std::vector<common_control_vector_load_info> & load_infos);
+std::array<uint8_t, 32> common_projection_digest(llama_cvec_mode mode, int32_t n_embd, int32_t n_dir,
+        float scale, const std::vector<float> & data);
+
+// Load control vectors. In ADD mode, scales each by strength and adds them together.
+// In PROJECT / PROJECT_POS mode, accepts 1D [n_embd] or 2D [n_embd, k] direction bases
+// and concatenates multiple files as basis columns per layer (scaled linearly by scale).
+// When n_layer > 0, direction layer indices must be in [1, n_layer].
+// On error, returns {-1, ...}
+common_control_vector_data common_control_vector_load(
+        const std::vector<common_control_vector_load_info> & load_infos,
+        int32_t n_layer = -1,
+        enum llama_cvec_mode mode = LLAMA_CVEC_MODE_ADD);
 
 //
 // Split utils
