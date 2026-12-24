@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,7 +29,10 @@
 #include <vector>
 
 // remember to bump this if the serialization format changes
-#define MTMD_SERIALIZATION_VERSION 3
+#define MTMD_SERIALIZATION_VERSION 4
+
+// oldest compat version that can be loaded
+#define MTMD_SERIALIZATION_VERSION_MIN 3
 
 struct mtmd_serialization {
     // note: using 64-bit here for future-proofing
@@ -46,7 +50,7 @@ struct mtmd_serialization {
         // copy buf to data
         data.assign(buf, buf + len);
         uint64_t ver_in = read<uint64_t>();
-        if (ver_in != version) {
+        if (ver_in < MTMD_SERIALIZATION_VERSION_MIN || ver_in > version) {
             throw std::runtime_error("version mismatch");
         }
         this->version = ver_in;
@@ -107,6 +111,11 @@ void clip_image_f32::serialize(mtmd_serialization & ser) const {
     ser.write(add_viewsep);
     ser.write(add_newline);
     ser.write(lead_pad);
+    ser.write((int32_t)suffix_type);
+    ser.write((int32_t)anyres.grid_x);
+    ser.write((int32_t)anyres.grid_y);
+    ser.write((int32_t)anyres.orig_nx);
+    ser.write((int32_t)anyres.orig_ny);
     ser.write((int32_t)nx_);
     ser.write((int32_t)ny_);
 }
@@ -114,6 +123,17 @@ void clip_image_f32::deserialize(mtmd_serialization & ser) {
     add_viewsep = ser.read<bool>();
     add_newline = ser.read<bool>();
     lead_pad = ser.read<int32_t>();
+    if (ser.version >= 4) {
+        const int32_t suffix_raw = ser.read<int32_t>();
+        if (suffix_raw < 0 || suffix_raw >= CLIP_SUFFIX_COUNT) {
+            throw std::runtime_error("invalid suffix type");
+        }
+        suffix_type = (clip_suffix_type)suffix_raw;
+        anyres.grid_x = ser.read<int32_t>();
+        anyres.grid_y = ser.read<int32_t>();
+        anyres.orig_nx = ser.read<int32_t>();
+        anyres.orig_ny = ser.read<int32_t>();
+    }
     nx_ = ser.read<int32_t>();
     ny_ = ser.read<int32_t>();
     buf.clear(); // always a placeholder after loading
@@ -207,8 +227,10 @@ enum mtmd_pos_type {
     MTMD_POS_TYPE_NORMAL,    // number of positions equals to number of tokens
     MTMD_POS_TYPE_MROPE,     // qwen-vl mrope style, each image takes max(t,h,w) position indexes
     MTMD_POS_TYPE_HUNYUANVL, // HunyuanVL mrope + BOI/EOI/newline layout with XD-RoPE dim-3
+    MTMD_POS_TYPE_CANVAS,    // MiniCPM-V 4.7: overview + slices in one chunk, sharing one 2D canvas (see mtmd_image_tokens::canvas_tile_grid)
     MTMD_POS_TYPE_COUNT,     // for validation
 };
+
 
 struct mtmd_image_tokens {
     uint32_t nx = 0; // number of tokens in x direction
@@ -220,6 +242,14 @@ struct mtmd_image_tokens {
         if (pos == MTMD_POS_TYPE_HUNYUANVL) {
             // [BOI] [row0 tokens + newline] ... [row(ny-1) tokens + newline] [EOI]
             return (nx + 1) * ny + 2;
+        }
+        if (pos == MTMD_POS_TYPE_CANVAS) {
+            uint32_t n = 0;
+            for (size_t k = 0; k < batch_f32.entries.size(); ++k) {
+                const auto [gw, gh] = canvas_tile_grid(k);
+                n += gw * gh + (uint32_t) clip_suffix_rows(batch_f32.entries[k].suffix_type).size();
+            }
+            return n;
         }
         uint32_t nz = batch_f32.entries.size();
         if (n_temporal_merge > 1) {
@@ -246,8 +276,17 @@ struct mtmd_image_tokens {
         return false;
     }
 
+    // MTMD_POS_TYPE_CANVAS: entries are [overview, slices row by row], nx/ny is the token grid of the last entry
+    // returns the token grid (w, h) of entry k, scaled from its pixel size
+    std::pair<uint32_t, uint32_t> canvas_tile_grid(size_t k) const {
+        const auto & ref = batch_f32.entries.back();
+        const auto & e   = batch_f32.entries[k];
+        return { (uint32_t) e.nx() * nx / ref.nx(), (uint32_t) e.ny() * ny / ref.ny() };
+    }
+
     bool can_batch_with(const mtmd_image_tokens & other) {
-        return nx == other.nx && ny == other.ny && pos == other.pos;
+        // a canvas chunk holds a whole image group, its layout is not given by nx/ny alone
+        return nx == other.nx && ny == other.ny && pos == other.pos && pos != MTMD_POS_TYPE_CANVAS;
     }
 
     mtmd_image_tokens clone() {
@@ -521,6 +560,9 @@ struct mtmd_context {
     bool tok_row_end_trail = false;
     bool ov_img_first      = false;
 
+    // MiniCPM-V 4.6/4.7 prepends an <image_id>N</image_id> tag before <image>
+    bool use_image_id = false;
+
     // string template for slice image delimiters with row/col (idefics3)
     std::string sli_img_start_tmpl;
 
@@ -685,6 +727,7 @@ struct mtmd_context {
                     image_preproc = std::make_unique<mtmd_image_preprocessor_llava_uhd>(ctx_v);
                 } break;
             case PROJECTOR_TYPE_MINICPMV4_6:
+            case PROJECTOR_TYPE_MINICPMV4_7:
                 {
                     slice_tmpl        = MTMD_SLICE_TMPL_MINICPMV_2_6;
                     tok_ov_img_start  = {lookup_token("<image>")};
@@ -694,6 +737,7 @@ struct mtmd_context {
                     tok_row_end       = {lookup_token("\n")};
                     tok_row_end_trail = false; // no trailing end-of-row token
                     ov_img_first      = true;
+                    use_image_id      = true;
                     image_preproc     = std::make_unique<mtmd_image_preprocessor_minicpmv>(ctx_v);
                 } break;
             case PROJECTOR_TYPE_QWEN2VL:
@@ -1158,6 +1202,47 @@ std::string mtmd_bitmap_group_id(const std::vector<const mtmd_bitmap *> & bitmap
     return id;
 }
 
+// MiniCPM-V 4.7: the suffix after each tile. The overview is </image>, or </image><slice> when there are crops
+// a crop is </slice><slice>, </slice>\n<slice> at the end of a row, and </slice> on the last crop
+static void mtmd_canvas_assign_suffixes(mtmd_image_preproc_out & preproc) {
+    const int n_col = preproc.grid_x;
+    const int n_row = preproc.grid_y;
+    if (preproc.entries.empty()) {
+        preproc.overview.suffix_type = CLIP_SUFFIX_MINICPMV_OV;
+        return;
+    }
+    preproc.overview.suffix_type = CLIP_SUFFIX_MINICPMV_OV_SLICE;
+    preproc.overview.anyres.grid_x = n_col;
+    preproc.overview.anyres.grid_y = n_row;
+    for (int y = 0; y < n_row; y++) {
+        for (int x = 0; x < n_col; x++) {
+            auto & suffix = preproc.entries[y * n_col + x].suffix_type;
+            const bool end_of_row = x == n_col - 1;
+            const bool end_of_grid = end_of_row && y == n_row - 1;
+            if (end_of_grid) {
+                suffix = CLIP_SUFFIX_MINICPMV_LAST;
+            } else if (end_of_row) {
+                suffix = CLIP_SUFFIX_MINICPMV_ROW_END;
+            } else {
+                suffix = CLIP_SUFFIX_MINICPMV_SLICE;
+            }
+        }
+    }
+}
+
+// Overview first, then slices row by row. nx and ny are the token grid of the last entry.
+static void mtmd_canvas_fill_tokens(mtmd_image_tokens & image_tokens, mtmd_image_preproc_out && preproc, uint32_t nx, uint32_t ny) {
+    mtmd_canvas_assign_suffixes(preproc);
+    image_tokens.pos = MTMD_POS_TYPE_CANVAS;
+    image_tokens.nx = nx;
+    image_tokens.ny = ny;
+    auto & entries = image_tokens.batch_f32.entries;
+    entries.push_back(std::move(preproc.overview));
+    for (auto & slice : preproc.entries) {
+        entries.push_back(std::move(slice));
+    }
+}
+
 struct mtmd_tokenizer {
     const mtmd_context * ctx;
 
@@ -1470,7 +1555,15 @@ struct mtmd_tokenizer {
             const bool has_tiling_grid = (preproc_out.grid_x > 0 && preproc_out.grid_y > 0)
                 || preproc_out.has_overview();
 
-            if (has_tiling_grid) {
+            if (has_tiling_grid && ctx->proj_type_v() == PROJECTOR_TYPE_MINICPMV4_7) {
+                GGML_ASSERT(bitmaps.size() == 1);
+                if (ctx->use_image_id) {
+                    add_text("<image_id>" + std::to_string(n_images_added) + "</image_id>", true);
+                }
+                add_text(ctx->tok_ov_img_start);
+                // the separators after <image> are appended by clip, see add_canvas_chunk()
+                add_canvas_chunk(std::move(preproc_out), bitmaps[0]->id);
+            } else if (has_tiling_grid) {
                 // [QWEN_VIDEO] we do not support "frame merging" for llama-uhd style, so no batching for now
                 GGML_ASSERT(bitmaps.size() == 1);
 
@@ -1489,6 +1582,9 @@ struct mtmd_tokenizer {
 
                 // add overview image (first)
                 if (ctx->ov_img_first) {
+                    if (ctx->use_image_id) {
+                        add_text("<image_id>" + std::to_string(n_images_added) + "</image_id>", true);
+                    }
                     add_text(ctx->tok_ov_img_start);
                     cur.entries.emplace_back(std::move(ov_chunk));
                     add_text(ctx->tok_ov_img_end);
@@ -1716,6 +1812,35 @@ struct mtmd_tokenizer {
         return 0;
     }
 
+    // MiniCPM-V 4.7: the overview and all slices go in one chunk, clip appends the separators after each tile:
+    //   [ov] </image><slice> [S00] </slice><slice> [S01] </slice>\n<slice> [S10] </slice><slice> [S11] </slice>
+    void add_canvas_chunk(mtmd_image_preproc_out && preproc_out, const std::string & id) {
+        GGML_ASSERT(preproc_out.has_overview());
+        GGML_ASSERT((int) preproc_out.entries.size() == preproc_out.grid_x * preproc_out.grid_y);
+        // token grid of the last entry, the grids of the other entries are scaled from it
+        const clip_image_f32 * ref = preproc_out.entries.empty() ? &preproc_out.overview : &preproc_out.entries.back();
+        const uint32_t nx = clip_n_output_tokens_x(ctx->ctx_v, ref);
+        const uint32_t ny = clip_n_output_tokens_y(ctx->ctx_v, ref);
+
+        mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
+        image_tokens->id = id;
+        mtmd_canvas_fill_tokens(*image_tokens, std::move(preproc_out), nx, ny);
+
+        size_t n_tokens = 0;
+        for (const auto & entry : image_tokens->batch_f32.entries) {
+            n_tokens += clip_n_output_tokens(ctx->ctx_v, &entry);
+        }
+        GGML_ASSERT(n_tokens == image_tokens->n_tokens());
+
+        mtmd_input_chunk chunk{
+            MTMD_INPUT_CHUNK_TYPE_IMAGE,
+            {}, // text tokens
+            std::move(image_tokens),
+            nullptr, // audio tokens
+        };
+        cur.entries.emplace_back(std::move(chunk));
+    }
+
     std::vector<mtmd_input_chunk> split_batch_to_chunk(mtmd_image_preproc_out && preproc_out, const std::string & id) {
         std::vector<mtmd_input_chunk> chunks;
 
@@ -1855,6 +1980,24 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
     if (image_tokens->is_placeholder()) {
         LOG_ERR("%s: image tokens batch is placeholder\n", __func__);
         return 1;
+    }
+
+    if (image_tokens->pos == MTMD_POS_TYPE_CANVAS) {
+        // the tiles differ in size, encode them one by one
+        size_t offset = 0;
+        for (const auto & entry : image_tokens->batch_f32.entries) {
+            clip_image_f32_batch one;
+            one.entries.push_back(entry);
+            std::vector<float> embd((size_t) n_embd_out * clip_n_output_tokens(ctx_clip, &entry));
+            if (!clip_image_batch_encode(ctx_clip, ctx->n_threads, &one, embd)) {
+                return 1;
+            }
+            GGML_ASSERT(offset + embd.size() <= out_embd.size());
+            std::copy(embd.begin(), embd.end(), out_embd.begin() + offset);
+            offset += embd.size();
+        }
+        GGML_ASSERT(offset == out_embd.size());
+        return 0;
     }
 
     bool ok = clip_image_batch_encode(
@@ -2537,6 +2680,126 @@ size_t mtmd_image_tokens_get_ny(const mtmd_image_tokens * image_tokens) {
     return image_tokens->ny;
 }
 
+// map a tile coordinate onto the canvas like the reference: round(linspace(0, span - 1, n)), round() breaks ties to even, matching nearbyint
+static uint32_t mtmd_canvas_scale(uint32_t index, uint32_t n, uint32_t span) {
+    if (n <= 1 || span <= 1) {
+        return 0;
+    }
+    const double v = (double) index * (double) (span - 1) / (double) (n - 1);
+    return std::min((uint32_t) std::nearbyint(v), span - 1);
+}
+
+// MTMD_POS_TYPE_CANVAS: canvas size (width, height) in tokens, the grid of slices, or the overview alone
+static std::pair<uint32_t, uint32_t> mtmd_canvas_size(const mtmd_image_tokens * image_tokens) {
+    const auto & grid = image_tokens->batch_f32.entries[0].anyres;
+    if (grid.is_tiled()) {
+        return {
+            (uint32_t) grid.grid_x * image_tokens->nx,
+            (uint32_t) grid.grid_y * image_tokens->ny,
+        };
+    }
+    return { image_tokens->nx, image_tokens->ny };
+}
+
+// The overview samples the whole canvas. A crop is its own row and column, shifted by the crop's top-left.
+static std::pair<uint32_t, uint32_t> mtmd_canvas_coord(const mtmd_image_tokens * image_tokens, size_t entry, uint32_t row, uint32_t col) {
+    if (entry == 0) {
+        const auto [width, height] = mtmd_canvas_size(image_tokens);
+        const auto [gw, gh] = image_tokens->canvas_tile_grid(0);
+        return {
+            mtmd_canvas_scale(row, gh, height),
+            mtmd_canvas_scale(col, gw, width),
+        };
+    }
+    const auto & grid = image_tokens->batch_f32.entries[0].anyres;
+    const uint32_t n_col = (uint32_t) grid.grid_x;
+    const uint32_t crop = (uint32_t) entry - 1;
+    return {
+        (crop / n_col) * image_tokens->ny + row,
+        (crop % n_col) * image_tokens->nx + col,
+    };
+}
+
+// MTMD_POS_TYPE_CANVAS: every tile shares the <image> token before the chunk as origin
+// the overview is stretched over the whole canvas, each slice fills its own cell; slot z is that origin
+// slot t is the KV cache position: a token keeps the previous t when it comes later on the canvas, otherwise it takes the next t
+static mtmd_decoder_pos mtmd_canvas_decoder_pos(const mtmd_image_tokens * image_tokens, llama_pos pos_0, size_t index) {
+    const auto & entries = image_tokens->batch_f32.entries;
+    const uint32_t origin = (uint32_t) (pos_0 - 1);
+    const uint32_t nx = image_tokens->nx;
+    const uint32_t ny = image_tokens->ny;
+    const auto [canvas_w, canvas_h] = mtmd_canvas_size(image_tokens);
+    const uint32_t n_col = (uint32_t) entries[0].anyres.grid_x;
+    uint32_t t = (uint32_t) pos_0;
+    bool seen = false;
+    uint32_t prev_h = 0;
+    uint32_t prev_w = 0;
+    auto advance = [&](uint32_t h, uint32_t w) {
+        if (seen && (h < prev_h || (h == prev_h && w <= prev_w))) {
+            t++;
+        }
+        seen = true;
+        prev_h = h;
+        prev_w = w;
+    };
+
+    auto at = [&](uint32_t h, uint32_t w) {
+        mtmd_decoder_pos pos;
+        pos.t = t;
+        pos.x = origin + w;
+        pos.y = origin + h;
+        pos.z = origin;
+        return pos;
+    };
+
+    for (size_t entry = 0; entry < entries.size(); ++entry) {
+        const auto [gw, gh] = image_tokens->canvas_tile_grid(entry);
+        const size_t n_content = (size_t) gw * (size_t) gh;
+        const auto [h0, w0] = mtmd_canvas_coord(image_tokens, entry, 0, 0);
+        const auto [h1, w1] = mtmd_canvas_coord(image_tokens, entry, gh - 1, gw - 1);
+        // Cells of a crop increase strictly in (h, w) and share the first cell's t.
+        // An overview only stays non-decreasing: a very wide or tall image can put two tokens on the same (h, w).
+        // The following marker is compared against the last cell.
+        advance(h0, w0);
+        if (index < n_content) {
+            const auto [h, w] = mtmd_canvas_coord(image_tokens, entry, (uint32_t) (index / gw), (uint32_t) (index % gw));
+            return at(h, w);
+        }
+        prev_h = h1;
+        prev_w = w1;
+        index -= n_content;
+
+        const auto & markers = clip_suffix_rows(entries[entry].suffix_type);
+        for (size_t j = 0; j < markers.size(); ++j) {
+            std::pair<uint32_t, uint32_t> cell;
+            if (markers[j] == 0) {
+                // </image>, one past the far corner
+                cell = { canvas_h, canvas_w };
+            } else if (markers[j] == 1) {
+                // <slice>, top-left of the next crop
+                GGML_ASSERT(n_col > 0);
+                cell = { ((uint32_t) entry / n_col) * ny, ((uint32_t) entry % n_col) * nx };
+            } else if (markers[j] == 2) {
+                // </slice>, last cell of this crop
+                cell = mtmd_canvas_coord(image_tokens, entry, gh - 1, gw - 1);
+            } else if (markers[j] == 3) {
+                // "\n", just past the right edge of this row of crops
+                GGML_ASSERT(n_col > 0 && entry > 0);
+                cell = { (((uint32_t) entry - 1) / n_col + 1) * ny - 1, n_col * nx };
+            } else {
+                GGML_ABORT("invalid canvas marker");
+            }
+            const auto [h, w] = cell;
+            advance(h, w);
+            if (index == j) {
+                return at(h, w);
+            }
+        }
+        index -= markers.size();
+    }
+    GGML_ABORT("token index out of range");
+}
+
 mtmd_decoder_pos mtmd_image_tokens_get_decoder_pos(const mtmd_image_tokens * image_tokens, llama_pos pos_0, size_t i) {
     mtmd_decoder_pos pos;
     switch (image_tokens->pos) {
@@ -2586,6 +2849,10 @@ mtmd_decoder_pos mtmd_image_tokens_get_decoder_pos(const mtmd_image_tokens * ima
                     pos.z = image_tokens->image_idx;
                 }
             } break;
+        case MTMD_POS_TYPE_CANVAS:
+            {
+                pos = mtmd_canvas_decoder_pos(image_tokens, pos_0, i);
+            } break;
         default:
             GGML_ABORT("invalid position type");
     }
@@ -2606,12 +2873,49 @@ llama_pos mtmd_image_tokens_get_n_pos(const mtmd_image_tokens * image_tokens) {
             // HunyuanVL: the sequential (dim-0) position advances by the full token count
             // (includes BOI/EOI and row newline tokens), not by max(nx, ny)
             return image_tokens->n_tokens();
+        case MTMD_POS_TYPE_CANVAS:
+            {
+                // Text starts at origin + max(height, width) + 1. pos_0 == 1 puts the origin at 0, so the span is that max.
+                // Markers on a 1x1 crop walk t past the canvas. Text then starts one position after that t.
+                const auto [canvas_w, canvas_h] = mtmd_canvas_size(image_tokens);
+                const llama_pos n_canvas = std::max(canvas_w, canvas_h);
+                const llama_pos n_kv = mtmd_canvas_decoder_pos(image_tokens, 1, image_tokens->n_tokens() - 1).t;
+                if (n_kv > n_canvas) {
+                    return n_kv;
+                }
+                return n_canvas;
+            }
         default:
             GGML_ABORT("invalid position type");
     }
 }
 
 // test function
+
+mtmd_input_chunk * mtmd_test_create_canvas_chunk(int ov_nx, int ov_ny, int n_col, int n_row, int nx, int ny) {
+    mtmd_image_preproc_out preproc_out;
+    preproc_out.overview.set_size({ ov_nx, ov_ny }, true, false);
+    preproc_out.grid_x = n_col;
+    preproc_out.grid_y = n_row;
+    for (int i = 0; i < n_col * n_row; i++) {
+        clip_image_f32 slice;
+        slice.set_size({ nx, ny }, true, false);
+        preproc_out.entries.push_back(std::move(slice));
+    }
+    const bool has_slices = n_col * n_row > 0;
+
+    // create a canvas chunk
+    mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
+    mtmd_canvas_fill_tokens(*image_tokens, std::move(preproc_out),
+                            has_slices ? (uint32_t) nx : (uint32_t) ov_nx,
+                            has_slices ? (uint32_t) ny : (uint32_t) ov_ny);
+    return new mtmd_input_chunk{
+        MTMD_INPUT_CHUNK_TYPE_IMAGE,
+        {}, // text tokens
+        std::move(image_tokens),
+        nullptr, // audio tokens
+    };
+}
 
 mtmd_input_chunks * mtmd_test_create_input_chunks() {
     mtmd_input_chunks * chunks = mtmd_input_chunks_init();
